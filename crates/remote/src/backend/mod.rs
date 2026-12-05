@@ -12,6 +12,7 @@
 mod error;
 mod fetched_transaction;
 mod node_bytes;
+mod pq_addresses;
 mod rpc_tree;
 mod shielded_pool;
 mod state_backend;
@@ -61,6 +62,7 @@ const TREE_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(4_096).unwrap();
 pub struct RemoteBackend {
     node: ZakuraClient,
     network: Network,
+    pq_address_index: bool,
     /// The tree states that the node gave. They do not change.
     tree_states: Mutex<LruCache<block::Hash, TreeState>>,
     /// The transactions of the latest `getrawmempool` answer. The node mempool bounds it.
@@ -90,7 +92,9 @@ impl RemoteBackend {
         if found != expected {
             return Err(RemoteConnectError::WrongGenesis { expected, found });
         }
+        let pq_address_index = pq_addresses::probe(&node, &network).await;
         Ok(Self {
+            pq_address_index,
             node,
             network,
             tree_states: Mutex::new(LruCache::new(TREE_CACHE_ENTRIES)),

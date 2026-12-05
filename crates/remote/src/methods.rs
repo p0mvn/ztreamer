@@ -265,6 +265,14 @@ impl ZakuraClient {
         self.call(Method::GetAddressUtxos, (request,)).await
     }
 
+    /// Reads the array returned by a node with PQ address indexing and chainInfo disabled.
+    pub(crate) async fn indexed_utxos<R: DeserializeOwned>(
+        &self,
+        request: &GetAddressUtxosRequest,
+    ) -> Result<Vec<R>, RpcError> {
+        self.call(Method::GetAddressUtxos, (request,)).await
+    }
+
     /// `getstandardfee`: the fee per logical action that the node recommends.
     pub async fn get_standard_fee(&self) -> Result<StandardFee, RpcError> {
         self.call(Method::GetStandardFee, ()).await.map(|answer: GetStandardFeeResponse| {

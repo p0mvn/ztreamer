@@ -449,3 +449,50 @@ async fn standard_fee_without_the_method_is_unimplemented() {
     let error = backend(&mock).await.standard_fee().await.unwrap_err();
     assert!(matches!(error, BackendError::Unimplemented(_)), "{error}");
 }
+
+#[tokio::test]
+async fn indexed_regtest_reports_spent_history_and_typed_coins() {
+    let network = Network::new_regtest(Default::default());
+    let lock = ztreamer_backend::PqLock { format: 0, scheme: 1, commitment: [7; 32] };
+    let address = TransparentAddress::pq(&network, lock);
+    let txid = block_1().transactions[0].hash();
+    let genesis = network.genesis_hash().to_string();
+    let mock = MockNode::start(move |_, seen| match seen.body["method"].as_str().unwrap() {
+        "getblockchaininfo" => {
+            let mut info = serde_json::to_value(GetBlockchainInfoResponse::default()).unwrap();
+            info["chain"] = json!("test");
+            Reply::Result(info)
+        }
+        "getblockhash" => Reply::Result(json!(genesis)),
+        "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
+        "getaddresstxids" => Reply::Result(json!([txid.to_string()])),
+        "getaddressutxos" => Reply::Result(json!([{
+            "address": address.to_string(), "txid": txid.to_string(), "outputIndex": 3,
+            "script": "", "satoshis": 5000, "height": 2
+        }])),
+        _ => Reply::Close,
+    })
+    .await;
+    let backend =
+        RemoteBackend::connect(ZakuraClient::new(RpcClient::new(mock.config()).unwrap()), network)
+            .await
+            .unwrap();
+    assert!(backend.supports_pq_transparent());
+    assert_eq!(
+        backend
+            .address_transaction_ids(address, block::Height(0)..=block::Height(5))
+            .await
+            .unwrap(),
+        [txid]
+    );
+    let outputs = backend.address_utxos(HashSet::from([address])).await.unwrap();
+    assert_eq!(
+        outputs,
+        [AddressUtxo {
+            address,
+            outpoint: transparent::OutPoint { hash: txid, index: 3 },
+            height: block::Height(2),
+            output: AddressUtxoOutput::Pq { value: Amount::try_from(5000_u64).unwrap(), lock }
+        }]
+    );
+}
