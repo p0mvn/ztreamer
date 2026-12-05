@@ -152,7 +152,14 @@ impl Launcher {
         let compact = CompactService::with_backend(
             Arc::clone(stage.index),
             follower.subscribe(),
-            stage.network.bip70_network_name(),
+            match stage.network {
+                zakura_chain::parameters::Network::Testnet(parameters)
+                    if parameters.is_regtest() =>
+                {
+                    String::from("regtest")
+                }
+                network => network.bip70_network_name(),
+            },
             wallet,
         )
         .with_ping_enabled(self.config.servers.ping_very_insecure)

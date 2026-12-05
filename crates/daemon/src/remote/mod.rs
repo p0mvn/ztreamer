@@ -13,7 +13,7 @@ use eyre::{Result, WrapErr, eyre};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
-use zakura_chain::parameters::Network;
+use zakura_chain::{block::Height, parameters::Network};
 use zakura_rpc::client::GetBlockchainInfoResponse;
 use ztreamer_index::index::range_meta::NodeId;
 use ztreamer_remote::{
@@ -192,7 +192,20 @@ impl Node for RemoteNode {
         let ControlFlow::Continue(info) = self.blockchain_info_when_up(shutdown).await? else {
             return Ok(ControlFlow::Break(()));
         };
-        let network = Network::try_from(NodeChain(info.chain()))?;
+        let mut network = Network::try_from(NodeChain(info.chain()))?;
+        if matches!(network, Network::Testnet(_)) {
+            // Both test chains use the BIP70 name "test". Only the genesis
+            // hash distinguishes an unconfigured Regtest node at this point.
+            let Some(genesis) =
+                shutdown.run_until_cancelled(self.client.get_block_hash(Height(0))).await
+            else {
+                return Ok(ControlFlow::Break(()));
+            };
+            let regtest = Network::new_regtest(Default::default());
+            if genesis?.hash() == regtest.genesis_hash() {
+                network = regtest;
+            }
+        }
         info!(%network, "remote zakura network");
         self.chain = Some((network.clone(), info));
         Ok(ControlFlow::Continue(network))

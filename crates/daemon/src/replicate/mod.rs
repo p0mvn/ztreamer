@@ -126,7 +126,6 @@ impl Replica {
         stage: &StageContext<'_>,
     ) -> Result<ControlFlow<()>> {
         let &StageContext { index, network, shutdown, .. } = stage;
-        let source = self.source.clone().map_or_else(|| ReplicaSource::published(network), Ok)?;
         // `RemoteComponents::wallet` checks the chain and the genesis block again, after the
         // import. The import can take hours, and in that time the node can restart on another
         // chain, or another node can answer at the URL. That second check refuses such a node
@@ -148,6 +147,14 @@ impl Replica {
             first.0 - 1
         );
 
+        // A disposable Regtest has no published snapshot. The normal catch-up
+        // stage reads the retained blocks directly from the validated node.
+        if self.source.is_none()
+            && matches!(network, Network::Testnet(parameters) if parameters.is_regtest())
+        {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let source = self.source.clone().map_or_else(|| ReplicaSource::published(network), Ok)?;
         let ranges = match source.connect(self.key).await {
             Err(error) if sealed.is_some() && out_of_reach(&error) => {
                 return Ok(skip_import(&source, error));

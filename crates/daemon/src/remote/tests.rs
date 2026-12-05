@@ -164,6 +164,27 @@ async fn refuses_a_node_with_another_genesis_block() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_regtest_identifies_genesis_and_indexes_without_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let block = zakura_chain::block::genesis::regtest_genesis_block();
+    let chain = MockChain::new(std::slice::from_ref(block.as_ref()));
+    let mock = node_with_chain_name("test", &chain).await;
+    let mut config = config(&dir, &mock.url().to_string());
+    let crate::Mode::Remote(remote) = &mut config.mode else { unreachable!() };
+    remote.replicate_from = None;
+    config.sync.index_only = true;
+    let regtest = Network::new_regtest(Default::default());
+    let mut remote = node(&config);
+    assert_eq!(
+        remote.network(&CancellationToken::new()).await.unwrap(),
+        ControlFlow::Continue(regtest.clone())
+    );
+    run(config).await.unwrap();
+    let index = self::config(&dir, "http://127.0.0.1:1").index.open(&regtest).await.unwrap();
+    assert_eq!(index.state().unwrap().durable_tip().map(|tip| tip.height), Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refuses_a_node_that_pruned_the_next_block() {
     let dir = tempfile::tempdir().unwrap();
     let chain = MockChain::new(&chain(10));
