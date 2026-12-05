@@ -75,13 +75,24 @@ fn parses_legacy_and_canonical_tu_pq_addresses_across_networks() {
     let test_str = test.to_string();
     let reg_str = reg.to_string();
 
-    // ZIP 316 R2 lengths: 50 bytes -> 80 Bech32m data chars + 6 checksum + HRP + '1'.
+    // ZIP 316 R2 lengths (common#812 33-byte receiver): 51 bytes -> 82 Bech32m data chars + 6
+    // checksum + HRP + '1'.
     assert!(main_str.starts_with("tu1"));
-    assert_eq!(main_str.len(), 89);
+    assert_eq!(main_str.len(), 91);
     assert!(test_str.starts_with("tutest1"));
-    assert_eq!(test_str.len(), 93);
+    assert_eq!(test_str.len(), 95);
     assert!(reg_str.starts_with("turegtest1"));
-    assert_eq!(reg_str.len(), 96);
+    assert_eq!(reg_str.len(), 98);
+
+    // Matches Zakura's canonical `PqAddress` encoding across all networks.
+    let zakura_lock =
+        transparent::PqLock { parameters: transparent::PqParameters::Bonsai, commitment };
+    assert_eq!(
+        main_str,
+        transparent::PqAddress::new(Network::Mainnet.kind(), zakura_lock).to_string()
+    );
+    assert_eq!(test_str, transparent::PqAddress::new(testnet.kind(), zakura_lock).to_string());
+    assert_eq!(reg_str, transparent::PqAddress::new(regtest.kind(), zakura_lock).to_string());
 
     assert_eq!(TransparentAddress::parse(&main_str, &Network::Mainnet).unwrap(), main);
     assert_eq!(TransparentAddress::parse(&test_str, &testnet).unwrap(), test);
@@ -123,11 +134,15 @@ fn accepts_valid_expiry_and_should_understand_metadata_with_canonical_reply() {
     let lock = PqLock::new(0, 1, commitment).unwrap();
     let canonical = TransparentAddress::pq(&Network::Mainnet, lock);
 
+    let mut receiver = [0u8; 33];
+    receiver[0] = PQ_SCHEME_BONSAI;
+    receiver[1..].copy_from_slice(&commitment);
+
     // PQ receiver + SHOULD-understand (0xC1) + ExpiryHeight (0xE0) + ExpiryTime (0xE1).
     let with_metadata = encode_ua_with_items(
         "tu",
         &[
-            (0x04, &commitment),
+            (0x04, &receiver),
             (0xC1, &[0xde, 0xad]),
             (0xE0, &500_000u32.to_le_bytes()),
             (0xE1, &1_700_000_000u64.to_le_bytes()),
@@ -144,32 +159,36 @@ fn accepts_valid_expiry_and_should_understand_metadata_with_canonical_reply() {
 #[test]
 fn enforces_pqt_ua_5_rejection_matrix() {
     let commitment: [u8; 32] = std::array::from_fn(|i| 0x20 + i as u8);
+    let mut receiver = [0u8; 33];
+    receiver[0] = PQ_SCHEME_BONSAI;
+    receiver[1..].copy_from_slice(&commitment);
+    let mut unknown_scheme_receiver = receiver;
+    unknown_scheme_receiver[0] = 2;
     let p2pkh = [0x11u8; 20];
 
     let invalid_cases: &[(&str, String)] = &[
         // PQ plus P2PKH (two data items: D1 rejects).
-        ("pq_plus_p2pkh", encode_ua_with_items("tu", &[(0x00, &p2pkh), (0x04, &commitment)])),
+        ("pq_plus_p2pkh", encode_ua_with_items("tu", &[(0x00, &p2pkh), (0x04, &receiver)])),
         // PQ plus unknown receiver (catches code counting only recognized receivers).
         (
             "pq_plus_unknown_receiver",
-            encode_ua_with_items("tu", &[(0x04, &commitment), (0xFFFA, &[1, 2, 3, 4])]),
+            encode_ua_with_items("tu", &[(0x04, &receiver), (0xFFFA, &[1, 2, 3, 4])]),
         ),
         // Two PQ receivers (duplicate typecode).
-        (
-            "two_pq_receivers",
-            encode_ua_with_items("tu", &[(0x04, &commitment), (0x04, &commitment)]),
-        ),
+        ("two_pq_receivers", encode_ua_with_items("tu", &[(0x04, &receiver), (0x04, &receiver)])),
         // Unsorted items (metadata before data).
         (
             "unsorted_items",
-            encode_ua_with_items("tu", &[(0xE0, &10u32.to_le_bytes()), (0x04, &commitment)]),
+            encode_ua_with_items("tu", &[(0xE0, &10u32.to_le_bytes()), (0x04, &receiver)]),
         ),
-        // Wrong PQ receiver length (31 bytes instead of 32).
-        ("short_pq_receiver", encode_ua_with_items("tu", &[(0x04, &commitment[..31])])),
+        // Pre-common#812 32-byte receiver (missing scheme byte).
+        ("legacy_32_byte_pq_receiver", encode_ua_with_items("tu", &[(0x04, &commitment)])),
+        // Unknown PQ scheme byte.
+        ("unknown_pq_scheme", encode_ua_with_items("tu", &[(0x04, &unknown_scheme_receiver)])),
         // `zu` with a PQ receiver.
-        ("zu_with_pq", encode_ua_with_items("zu", &[(0x04, &commitment)])),
+        ("zu_with_pq", encode_ua_with_items("zu", &[(0x04, &receiver)])),
         // Revision 0 `u` with a PQ receiver.
-        ("r0_u_with_pq", encode_ua_with_items("u", &[(0x04, &commitment)])),
+        ("r0_u_with_pq", encode_ua_with_items("u", &[(0x04, &receiver)])),
         // Metadata only (no data item).
         (
             "metadata_only",
@@ -178,17 +197,17 @@ fn enforces_pqt_ua_5_rejection_matrix() {
         // Malformed ExpiryHeight (3 bytes instead of 4).
         (
             "malformed_expiry_height",
-            encode_ua_with_items("tu", &[(0x04, &commitment), (0xE0, &[1, 2, 3])]),
+            encode_ua_with_items("tu", &[(0x04, &receiver), (0xE0, &[1, 2, 3])]),
         ),
         // Malformed ExpiryTime (4 bytes instead of 8).
         (
             "malformed_expiry_time",
-            encode_ua_with_items("tu", &[(0x04, &commitment), (0xE1, &[1, 2, 3, 4])]),
+            encode_ua_with_items("tu", &[(0x04, &receiver), (0xE1, &[1, 2, 3, 4])]),
         ),
         // Unknown MUST-understand metadata item (0xE2..=0xFC).
         (
             "unknown_must_understand",
-            encode_ua_with_items("tu", &[(0x04, &commitment), (0xE2, &[0x01])]),
+            encode_ua_with_items("tu", &[(0x04, &receiver), (0xE2, &[0x01])]),
         ),
         // Retired standalone `tpq1...` string.
         (
@@ -198,7 +217,7 @@ fn enforces_pqt_ua_5_rejection_matrix() {
         // String exceeding the 256-character DoS cap (valid UA with large SHOULD-understand item).
         (
             "over_256_char_cap",
-            encode_ua_with_items("tu", &[(0x04, &commitment), (0xC1, &[0xaa; 130])]),
+            encode_ua_with_items("tu", &[(0x04, &receiver), (0xC1, &[0xaa; 130])]),
         ),
     ];
 
@@ -215,7 +234,7 @@ fn enforces_pqt_ua_5_rejection_matrix() {
     assert!(invalid_cases.last().unwrap().1.len() > 256);
 
     // Corrupted Bech32m checksum is rejected.
-    let mut bad_chk = encode_ua_with_items("tu", &[(0x04, &commitment)]).into_bytes();
+    let mut bad_chk = encode_ua_with_items("tu", &[(0x04, &receiver)]).into_bytes();
     *bad_chk.last_mut().unwrap() = if *bad_chk.last().unwrap() == b'q' { b'p' } else { b'q' };
     assert_eq!(
         TransparentAddress::parse(&String::from_utf8(bad_chk).unwrap(), &Network::Mainnet),
@@ -223,8 +242,8 @@ fn enforces_pqt_ua_5_rejection_matrix() {
     );
 
     // Wrong 16-byte HRP padding is rejected.
-    let mut bad_pad_raw = vec![0x04, 32];
-    bad_pad_raw.extend_from_slice(&commitment);
+    let mut bad_pad_raw = vec![0x04, 33];
+    bad_pad_raw.extend_from_slice(&receiver);
     bad_pad_raw.extend_from_slice(&[0u8; 16]); // missing "tu" prefix in padding
     f4jumble(&mut bad_pad_raw);
     let bad_pad = encode_bech32m_bytes("tu", &bad_pad_raw);

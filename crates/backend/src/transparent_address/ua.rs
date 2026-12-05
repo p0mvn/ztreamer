@@ -20,8 +20,11 @@ const HRP_PADDING_LEN: usize = 16;
 /// Maximum valid ZIP 316 typecode and item length value.
 const MAX_TYPECODE: u32 = 0x0200_0000;
 
-/// Provisional ZIP 316 receiver typecode for Bonsai (format 0, scheme 1) PQ transparent outputs.
-const PQ_BONSAI_TYPECODE: u32 = 0x04;
+/// Provisional ZIP 316 receiver typecode for format-0 PQ transparent outputs (1-byte scheme +
+/// 32-byte commitment, matching `zakura-core/common#812`).
+const PQ_FORMAT_0_TYPECODE: u32 = 0x04;
+/// Encoded length of a format-0 PQ receiver: 1-byte scheme + 32-byte commitment.
+const PQ_RECEIVER_LEN: usize = 33;
 /// Start of ZIP 316 metadata item typecodes (`0xC0..=0xFC`).
 const METADATA_TYPECODE_MIN: u32 = 0xC0;
 /// End of ZIP 316 metadata item typecodes (`0xC0..=0xFC`).
@@ -48,7 +51,8 @@ pub(crate) fn canonical_pq_hrp(network: &Network) -> &'static str {
 /// - accepts only `tu`, `tutest`, or `turegtest`;
 /// - verifies Bech32m checksum, strict 5→8-bit padding, F4Jumble⁻¹, and 16-byte HRP padding;
 /// - requires strictly ascending canonical CompactSize TLV items with exact consumption;
-/// - requires **exactly one** data item, which must be a defined PQ receiver (`0x04`, 32 bytes);
+/// - requires **exactly one** data item, which must be a defined PQ receiver (`0x04`, 33 bytes:
+///   1-byte scheme + 32-byte commitment);
 /// - validates and ignores Address Expiry (`0xE0` = 4B, `0xE1` = 8B), rejects other
 ///   MUST-understand items (`0xE2..=0xFC`), and ignores unknown SHOULD-understand items
 ///   (`0xC0..=0xDF`).
@@ -96,9 +100,10 @@ pub(crate) fn parse_pq_tu_lookup(
 /// Unified Address string.
 pub(crate) fn encode_pq_tu_canonical(hrp: &str, lock: PqLock) -> String {
     let typecode = typecode_for_lock(lock);
-    let mut raw = Vec::with_capacity(2 + 32 + HRP_PADDING_LEN);
+    let mut raw = Vec::with_capacity(2 + PQ_RECEIVER_LEN + HRP_PADDING_LEN);
     raw.push(typecode as u8);
-    raw.push(32);
+    raw.push(PQ_RECEIVER_LEN as u8);
+    raw.push(lock.scheme);
     raw.extend_from_slice(&lock.commitment);
     raw.extend_from_slice(&hrp_padding(hrp));
     f4jumble(&mut raw);
@@ -107,7 +112,7 @@ pub(crate) fn encode_pq_tu_canonical(hrp: &str, lock: PqLock) -> String {
 
 const fn typecode_for_lock(lock: PqLock) -> u32 {
     match (lock.format, lock.scheme) {
-        (PQ_FORMAT_0, PQ_SCHEME_BONSAI) => PQ_BONSAI_TYPECODE,
+        (PQ_FORMAT_0, PQ_SCHEME_BONSAI) => PQ_FORMAT_0_TYPECODE,
         _ => unreachable!(),
     }
 }
@@ -167,9 +172,10 @@ fn parse_single_pq_items(mut bytes: &[u8]) -> Option<PqLock> {
             // Unknown SHOULD-understand metadata items are ignored.
             METADATA_TYPECODE_MIN..METADATA_EXPIRY_HEIGHT => {}
             // Data item: lookup rule (D1) allows exactly one data item, and it must be a PQ receiver.
-            PQ_BONSAI_TYPECODE => {
-                let commitment: [u8; 32] = value.try_into().ok()?;
-                pq_lock = Some(PqLock::new(PQ_FORMAT_0, PQ_SCHEME_BONSAI, commitment)?);
+            PQ_FORMAT_0_TYPECODE => {
+                let (&scheme, commitment) = value.split_first()?;
+                let commitment: [u8; 32] = commitment.try_into().ok()?;
+                pq_lock = Some(PqLock::new(PQ_FORMAT_0, scheme, commitment)?);
             }
             // Any other receiver (known or unknown) fails D1.
             _ => return None,

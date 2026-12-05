@@ -10,6 +10,8 @@ description = "The ztreamer daemon: the node modes, the indexing, the head follo
 workspace = true
 
 [features]
+# Enable the draft NU8 branch ID (`0x42e13092`) only in private Regtest / pqnet builds.
+bonsai-regtest = ["zakura-chain/nu8-private"]
 # Stores and serves `[2^64] * epk` for each Orchard and Ironwood action, for faster wallet trial
 # decryption. It changes the index format: an index built with it must be built again without it.
 epk-shift = ["ztreamer-index/epk-shift"]

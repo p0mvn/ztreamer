@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use tonic::Status;
 use zakura_chain::{
     serialization::{BytesInDisplayOrder as _, ZcashDeserialize as _},
-    transaction,
+    transaction, transparent,
 };
 use ztreamer_chain::{
     codec::CodecError,
@@ -195,21 +195,7 @@ pub(crate) fn add_transparent_txs<'a>(
     transactions: impl IntoIterator<Item = &'a transaction::Transaction>,
 ) {
     for (index, tx) in transactions.into_iter().enumerate() {
-        let vin: Vec<_> = tx
-            .spent_outpoints()
-            .map(|outpoint| proto::CompactTxIn {
-                prevout_txid: outpoint.hash.0.to_vec(),
-                prevout_index: outpoint.index,
-            })
-            .collect();
-        let vout: Vec<_> = tx
-            .outputs()
-            .iter()
-            .map(|output| proto::TxOut {
-                value: output.value.into(),
-                script_pub_key: output.lock_script.as_raw_bytes().to_vec(),
-            })
-            .collect();
+        let (vin, vout) = legacy_transparent_io(tx);
         if vin.is_empty() && vout.is_empty() {
             continue;
         }
@@ -248,21 +234,7 @@ pub(crate) fn compact_mempool_txs(
         if pools.transparent {
             let transaction = transaction::Transaction::zcash_deserialize(bytes.as_slice())
                 .map_err(|error| Status::internal(error.to_string()))?;
-            let vin: Vec<_> = transaction
-                .spent_outpoints()
-                .map(|outpoint| proto::CompactTxIn {
-                    prevout_txid: outpoint.hash.0.to_vec(),
-                    prevout_index: outpoint.index,
-                })
-                .collect();
-            let vout: Vec<_> = transaction
-                .outputs()
-                .iter()
-                .map(|output| proto::TxOut {
-                    value: output.value.into(),
-                    script_pub_key: output.lock_script.as_raw_bytes().to_vec(),
-                })
-                .collect();
+            let (vin, vout) = legacy_transparent_io(&transaction);
             if !vin.is_empty() || !vout.is_empty() {
                 let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
                     txid: txid.0.to_vec(),
@@ -301,6 +273,34 @@ pub(crate) fn excluded_txids(
         }
     }
     excluded
+}
+
+/// Extracts legacy transparent inputs and outputs for `CompactTx.{vin, vout}`.
+///
+/// Reads `inputs()` rather than `spent_outpoints()` because `spent_outpoints()` chains v7
+/// post-quantum inputs after legacy inputs, and `CompactTx.vin` carries legacy transparent inputs
+/// only.
+fn legacy_transparent_io(
+    tx: &transaction::Transaction,
+) -> (Vec<proto::CompactTxIn>, Vec<proto::TxOut>) {
+    let vin = tx
+        .inputs()
+        .iter()
+        .filter_map(transparent::Input::outpoint)
+        .map(|outpoint| proto::CompactTxIn {
+            prevout_txid: outpoint.hash.0.to_vec(),
+            prevout_index: outpoint.index,
+        })
+        .collect();
+    let vout = tx
+        .outputs()
+        .iter()
+        .map(|output| proto::TxOut {
+            value: output.value.into(),
+            script_pub_key: output.lock_script.as_raw_bytes().to_vec(),
+        })
+        .collect();
+    (vin, vout)
 }
 
 fn convert_transaction(

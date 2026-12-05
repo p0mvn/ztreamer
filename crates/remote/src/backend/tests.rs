@@ -310,7 +310,7 @@ async fn address_reads_parse_each_answer() {
         "getaddressbalance" => Reply::Result(json!({"balance": 5, "received": 7})),
         _ => Reply::Result(
             serde_json::to_value(vec![Utxo::new(
-                ADDRESS.parse().unwrap(),
+                ADDRESS.parse::<transparent::Address>().unwrap(),
                 txid,
                 transparent::OutputIndex::from_index(2),
                 transparent::Script::new(&[0x51]),

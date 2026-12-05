@@ -14,35 +14,35 @@ use zakura_test::vectors::{
     BLOCK_MAINNET_949496_BYTES, BLOCK_MAINNET_1687106_BYTES, BLOCK_TESTNET_1842421_BYTES,
 };
 
-// Known-answer v7 vectors serialized by Zakura (`18a5c6fe7`, `v7/tests/vectors.rs`).
+// Known-answer v7 vectors serialized by Zakura (`9dc9578e0`, `v7/tests/vectors.rs`).
 const ZAKURA_V7_COINBASE_HEX: &str = concat!(
-    "07000080f7fffffffeffffff00000000c1c62d00020000a0eacdf7ffffffff01006015320800000000020000",
-    "24000160153208000000001976a914000102030405060708090a0b0c0d0e0f1011121388ac010016c1c62d00",
-    "902f500900000000301a1e0100000000000000",
+    "07000080f7ffffff9230e142c1c62d0002000070d0aff6ffffffff0100902f50090000000002000026000190",
+    "2f5009000000001976a914000102030405060708090a0b0c0d0e0f1011121388ac000001000fc1c62d00902f",
+    "50090000000000000000",
 );
 const ZAKURA_V7_SAPLING_HEX: &str = concat!(
-    "07000080f7fffffffeffffff0000000000000000030000e00bf1ffffffffff020040420f00000000000500e0",
-    "b1ffffffffffff020000440002c0270900000000001976a914000102030405060708090a0b0c0d0e0f101112",
-    "1388ac60cc05000000000017a9141f202122232425262728292a2b2c2d2e2f303132870200c20253f428426a",
-    "c6bcfa295c1e7ae66e7dc6632fc043db4af8013aecfcae5e0d54e2931503fd4666dad3d80d4af21b6439071e",
-    "76f59a87ca62606f346c7f95cc21a89336015c362c143165a6701b787fc6cc25c1c6809b329b24b58992d532",
-    "dc450499789f4c06545b2d31f7dbe864f19b3737130613441d97f6a87c4b3453352c83cb8649688f6cff47d2",
-    "b6c4f131ac0005efb734f7fb036f319df87960483e3e8c389bf1d96fc04fc2288284cd482406727b3aa24f0e",
-    "89cc229d1dc47cd444b38f00010200fd66025449f09cac000d4f1a5efd97c6c50be1e02c1bae71e81a6dbbb4",
-    "74ec3f7cd73c749bac26ce7db2d998a5b5b3f697f8fa5d28e76bc879e52dbbe5ca278873a849599d15ce608a",
-    "9839d60827ae18f05bca1120c6266b1179a483bacc90430ce36f613d597e4491e22c966c3d24fa20e6ba5c01",
-    "a0c37d94965f6cea50c8784348294d789f6604fd9625619e674d5b5b47065c0f52b551e128f9574ddb3186ae",
-    "0da070491707211ac47d321d678f9ac8810eba17b3990f6876776f17b21c5086339a078a4f8a8ffef10776a5",
-    "5c5fcd9ddd2f3338d982465c105787b25b1fd65b9e89d3928934b9feea35d80e51309e74d2eb320f15d7fe18",
-    "465b554b5dc3e5ade31bd6708a1ac42f41ec15004417d6bd65569726576220d1de9fac1df907f41e070857f1",
-    "deebdef39b7c833e2d628b8b46fbcfeec1af310603e92a026f72bd988fbc7092b568f0823918ebb787361b73",
-    "384234d1508627f4a0de041df79c7d3ab60af95c0b8c72125af9e6d38503f3dbd1bac8d49f17babeeb551ebf",
-    "10785d89917b3315189414ed0492b157f0f405a2493f6c4b4bb435e8170d43e034746059074401007641313d",
-    "24777b9350c5b0e3657fd02d90301fd0cecb2f666a1fb1195de61abcce5934d78f28f1c71f7725ed27d316f1",
-    "695a74b20d9bfd5565f751205bf972020100d0177231ce1421728a1a7cd82e5557d85380b9f23b779c40dfd4",
-    "75ffd20c1e87d7132a231ce9e87c71ca3fdd99219a9c3bfb78bc7d8e34262d1436a044a9760e01009dbdca70",
-    "8e73ffce7d8bafa6f9f342eb2619115490a31e3cd87335534295d8d6a6f9bd9894937b3ac9e819d6e6e14c08",
-    "146858dcb93ad5cb8e84506dc057c504",
+    "07000080f7ffffff9230e14200000000030000e00bf1ffffffffff020040420f00000000000500e0b1ffffff",
+    "ffffff020000460002c0270900000000001976a914000102030405060708090a0b0c0d0e0f1011121388ac60",
+    "cc05000000000017a9141f202122232425262728292a2b2c2d2e2f3031328700000200c20253f428426ac6bc",
+    "fa295c1e7ae66e7dc6632fc043db4af8013aecfcae5e0d54e2931503fd4666dad3d80d4af21b6439071e76f5",
+    "9a87ca62606f346c7f95cc21a89336015c362c143165a6701b787fc6cc25c1c6809b329b24b58992d532dc45",
+    "0499789f4c06545b2d31f7dbe864f19b3737130613441d97f6a87c4b3453352c83cb8649688f6cff47d2b6c4",
+    "f131ac0005efb734f7fb036f319df87960483e3e8c389bf1d96fc04fc2288284cd482406727b3aa24f0e89cc",
+    "229d1dc47cd444b38f00010200fd66025449f09cac000d4f1a5efd97c6c50be1e02c1bae71e81a6dbbb474ec",
+    "3f7cd73c749bac26ce7db2d998a5b5b3f697f8fa5d28e76bc879e52dbbe5ca278873a849599d15ce608a9839",
+    "d60827ae18f05bca1120c6266b1179a483bacc90430ce36f613d597e4491e22c966c3d24fa20e6ba5c01a0c3",
+    "7d94965f6cea50c8784348294d789f6604fd9625619e674d5b5b47065c0f52b551e128f9574ddb3186ae0da0",
+    "70491707211ac47d321d678f9ac8810eba17b3990f6876776f17b21c5086339a078a4f8a8ffef10776a55c5f",
+    "cd9ddd2f3338d982465c105787b25b1fd65b9e89d3928934b9feea35d80e51309e74d2eb320f15d7fe18465b",
+    "554b5dc3e5ade31bd6708a1ac42f41ec15004417d6bd65569726576220d1de9fac1df907f41e070857f1deeb",
+    "def39b7c833e2d628b8b46fbcfeec1af310603e92a026f72bd988fbc7092b568f0823918ebb787361b733842",
+    "34d1508627f4a0de041df79c7d3ab60af95c0b8c72125af9e6d38503f3dbd1bac8d49f17babeeb551ebf1078",
+    "5d89917b3315189414ed0492b157f0f405a2493f6c4b4bb435e8170d43e034746059074401007641313d2477",
+    "7b9350c5b0e3657fd02d90301fd0cecb2f666a1fb1195de61abcce5934d78f28f1c71f7725ed27d316f1695a",
+    "74b20d9bfd5565f751205bf972020100d0177231ce1421728a1a7cd82e5557d85380b9f23b779c40dfd475ff",
+    "d20c1e87d7132a231ce9e87c71ca3fdd99219a9c3bfb78bc7d8e34262d1436a044a9760e01009dbdca708e73",
+    "ffce7d8bafa6f9f342eb2619115490a31e3cd87335534295d8d6a6f9bd9894937b3ac9e819d6e6e14c081468",
+    "58dcb93ad5cb8e84506dc057c504",
 );
 const ZAKURA_V7_SAPLING_FIRST_NF: &str =
     "931503fd4666dad3d80d4af21b6439071e76f59a87ca62606f346c7f95cc21a8";
@@ -310,7 +310,7 @@ fn v7_rejects_framing_bounds_and_reports_enclosing_offsets() {
         with_trailing.push(0x99);
         let tx =
             encode_v7_tx(&[], &[((bundle_type, 0), &with_trailing)], &[((bundle_type, 0), &[1])]);
-        let expected_offset = 24 + compact_size_len(with_trailing.len()) + effect.len();
+        let expected_offset = 20 + compact_size_len(with_trailing.len()) + effect.len();
         assert!(matches!(
             parse_transaction(&tx, txid, 0),
             Err(TransactionParseError::TrailingBytes { offset }) if offset == expected_offset
@@ -320,7 +320,7 @@ fn v7_rejects_framing_bounds_and_reports_enclosing_offsets() {
     // Missing Orchard flags byte reports enclosing transaction offset.
     let no_flags = &orchard_effect[..orchard_effect.len() - 1];
     let tx_no_flags = encode_v7_tx(&[], &[((3, 0), no_flags)], &[((3, 0), &[1])]);
-    let expected_offset = 24 + compact_size_len(no_flags.len()) + no_flags.len();
+    let expected_offset = 20 + compact_size_len(no_flags.len()) + no_flags.len();
     assert!(matches!(
         parse_transaction(&tx_no_flags, txid, 0),
         Err(TransactionParseError::Truncated { offset }) if offset == expected_offset
@@ -347,21 +347,21 @@ fn v7_rejects_framing_bounds_and_reports_enclosing_offsets() {
     huge_deltas.extend_from_slice(&[0xfd, 0xff, 0xff]);
     assert!(matches!(
         parse_transaction(&huge_deltas, txid, 0),
-        Err(TransactionParseError::Truncated { offset: 23 })
+        Err(TransactionParseError::Truncated { offset: 19 })
     ));
 
     let mut huge_effects = v7_header_prefix();
     huge_effects.extend_from_slice(&[0x00, 0xfd, 0xff, 0xff]);
     assert!(matches!(
         parse_transaction(&huge_effects, txid, 0),
-        Err(TransactionParseError::Truncated { offset: 24 })
+        Err(TransactionParseError::Truncated { offset: 20 })
     ));
 
     let mut non_canonical = v7_header_prefix();
     non_canonical.extend_from_slice(&[0x00, 0x01, 0xfd, 0x07, 0x00, 0x00, 0x00, 0x00]);
     assert!(matches!(
         parse_transaction(&non_canonical, txid, 0),
-        Err(TransactionParseError::NonCanonicalCompactSize { offset: 22 })
+        Err(TransactionParseError::NonCanonicalCompactSize { offset: 18 })
     ));
 
     let mut huge_id = v7_header_prefix();
@@ -370,7 +370,7 @@ fn v7_rejects_framing_bounds_and_reports_enclosing_offsets() {
     huge_id.extend_from_slice(&[0x00, 0x00, 0x00]);
     assert!(matches!(
         parse_transaction(&huge_id, txid, 0),
-        Err(TransactionParseError::LengthLimit { offset: 22 })
+        Err(TransactionParseError::LengthLimit { offset: 18 })
     ));
 }
 
@@ -452,11 +452,10 @@ fn build_raw_block(
 }
 
 fn v7_header_prefix() -> Vec<u8> {
-    let mut out = Vec::with_capacity(20);
+    let mut out = Vec::with_capacity(16);
     out.extend_from_slice(&(7u32 | (1 << 31)).to_le_bytes());
     out.extend_from_slice(&V7_GROUP_ID.to_le_bytes());
     out.extend_from_slice(&0x1234_5678u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&100u32.to_le_bytes());
     out
 }

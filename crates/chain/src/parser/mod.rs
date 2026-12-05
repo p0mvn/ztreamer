@@ -21,12 +21,9 @@ const V5_GROUP_ID: u32 = 0x26a7_270a;
 const V6_GROUP_ID: u32 = 0xd884_b698;
 const V7_GROUP_ID: u32 = 0xffff_fff7;
 
-/// Common v7 header fields after `V7_GROUP_ID`: `nConsensusBranchId` (4) + `nLockTime` (4) +
-/// `nExpiryHeight` (4), matching Zakura's v7 codec (commit `18a5c6fe7`).
-///
-/// Later ZIP 248 drafts move `nLockTime` into the transparent bundle (leaving 8 bytes here).
-/// Update this constant in lockstep when Zakura migrates its v7 codec.
-const V7_HEADER_COMMON_BYTES: usize = 12;
+/// Common v7 header fields after `V7_GROUP_ID`: `nConsensusBranchId` (4) + `nExpiryHeight` (4),
+/// matching Zakura's NU8 v7 codec (`nLockTime` lives in the transparent bundle).
+const V7_HEADER_COMMON_BYTES: usize = 8;
 
 const BCTV14_JOINSPLIT_BYTES: usize = 1_802;
 const GROTH16_JOINSPLIT_BYTES: usize = 1_698;

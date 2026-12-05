@@ -10,6 +10,8 @@ description = "Zcash indexer and light-wallet server with an embedded or remote 
 workspace = true
 
 [features]
+# Enable the draft NU8 branch ID (`0x42e13092`) only in private Regtest / pqnet builds.
+bonsai-regtest = ["ztreamer-daemon/bonsai-regtest"]
 # The trace export over OTLP/gRPC, for `--otlp-endpoint`.
 otlp = ["ztreamer-daemon/otlp"]
 # Shifted ephemeral keys for faster wallet trial decryption. It changes the index format.

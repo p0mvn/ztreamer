@@ -19,7 +19,7 @@ use zakura_rpc::{
         GetAddressBalanceRequest, GetAddressTxIdsRequest, GetAddressUtxosResponse,
         GetRawMempoolResponse,
     },
-    methods::GetAddressUtxosRequest,
+    methods::{GetAddressUtxosRequest, UtxoAddress},
 };
 use zakura_state::HashOrHeight;
 use ztreamer_backend::{
@@ -208,6 +208,11 @@ impl StateBackend for RemoteBackend {
             .iter()
             .map(|utxo| {
                 let (address, hash, index, lock_script, zatoshis, height) = utxo.into_parts();
+                let UtxoAddress::Transparent(address) = address else {
+                    return Err(BackendError::Unexpected(format!(
+                        "remote zakura returned a PQ UTXO for a legacy address query: {address:?}"
+                    )));
+                };
                 Ok(AddressUtxo {
                     address: TransparentAddress::Legacy(address),
                     outpoint: transparent::OutPoint { hash, index: index.index() },

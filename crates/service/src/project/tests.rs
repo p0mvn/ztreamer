@@ -234,6 +234,51 @@ fn mempool_transparent_fields_are_opt_in_and_preserve_wire_values() {
 }
 
 #[test]
+fn v7_pq_inputs_do_not_leak_into_legacy_compact_vin() {
+    use zakura_chain::{parameters::NetworkUpgrade, transaction::v7::V7Fields, transparent};
+
+    let legacy_prevout = [1_u8; 32];
+    let mixed = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: transaction::LockTime::unlocked(),
+        expiry_height: block::Height(0),
+        inputs: vec![transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint { hash: transaction::Hash(legacy_prevout), index: 4 },
+            unlock_script: transparent::Script::new(&[]),
+            sequence: u32::MAX,
+        }],
+        outputs: vec![transparent::Output {
+            value: 123_u64.try_into().unwrap(),
+            lock_script: transparent::Script::new(&[0x51]),
+        }],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            pq_inputs: vec![transparent::PqInput {
+                outpoint: transparent::OutPoint { hash: transaction::Hash([2_u8; 32]), index: 9 },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[0x01]),
+            }],
+            ..V7Fields::default()
+        }),
+    };
+
+    // Pre-seed index 0 so `add_transparent_txs` skips `tx.hash()`, which needs `zakura-test`.
+    let mut block = proto::CompactBlock {
+        vtx: vec![proto::CompactTx { index: 0, txid: vec![0xaa; 32], ..Default::default() }],
+        ..Default::default()
+    };
+    add_transparent_txs(&mut block, [&mixed]);
+    assert_eq!(block.vtx.len(), 1);
+    assert_eq!(
+        block.vtx[0].vin,
+        vec![proto::CompactTxIn { prevout_txid: legacy_prevout.to_vec(), prevout_index: 4 }]
+    );
+    assert_eq!(block.vtx[0].vout, vec![proto::TxOut { value: 123, script_pub_key: vec![0x51] }]);
+}
+
+#[test]
 fn mempool_exclusions_drop_unambiguous_suffixes_only() {
     let orchard = shielded_transaction(&BLOCK_TESTNET_1842421_BYTES, |transaction| {
         transaction.orchard_actions().next().is_some()
