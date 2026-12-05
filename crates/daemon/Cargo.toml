@@ -10,6 +10,8 @@ description = "The ztreamer daemon: the node modes, the indexing, the head follo
 workspace = true
 
 [features]
+# Decode the provisional NU7.1 branch ID used by the disposable Regtest.
+bonsai-regtest = ["zakura-chain/zakura-test", "zakurad/pq"]
 # Stores and serves `[2^64] * epk` for each Orchard and Ironwood action, for faster wallet trial
 # decryption. It changes the index format: an index built with it must be built again without it.
 epk-shift = ["ztreamer-index/epk-shift"]
