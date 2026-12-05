@@ -2,12 +2,14 @@
 
 use std::collections::HashSet;
 
-use serde::Deserialize;
-use zakura_chain::{amount::Amount, block, parameters::Network, transparent};
-use zakura_rpc::{client::GetAddressBalanceRequest, methods::GetAddressUtxosRequest};
+use zakura_chain::{amount::Amount, parameters::Network, transparent};
+use zakura_rpc::{
+    client::{GetAddressBalanceRequest, Utxo},
+    methods::UtxoAddress,
+};
 use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, BackendError, PqLock, TransparentAddress};
 
-use super::{ZakuraClient, error::NodeCallError};
+use super::ZakuraClient;
 
 /// A successful balance lookup for a public probe address establishes that the index is readable.
 pub(crate) async fn probe(node: &ZakuraClient, network: &Network) -> bool {
@@ -19,69 +21,41 @@ pub(crate) async fn probe(node: &ZakuraClient, network: &Network) -> bool {
     node.get_address_balance(&GetAddressBalanceRequest::new(vec![probe.to_string()])).await.is_ok()
 }
 
-pub(crate) async fn utxos(
-    node: &ZakuraClient,
+/// Checks the indexed coin belongs to the query and preserves its typed lock.
+pub(crate) fn indexed_coin(
+    utxo: &Utxo,
     network: &Network,
     requested: &HashSet<TransparentAddress>,
-) -> Result<Vec<AddressUtxo>, BackendError> {
-    let request =
-        GetAddressUtxosRequest::new(requested.iter().map(ToString::to_string).collect(), false);
-    node.indexed_utxos::<IndexedUtxo>(&request)
-        .await
-        .map_err(NodeCallError)?
-        .into_iter()
-        .map(|row| row.into_output(network, requested))
-        .collect()
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct IndexedUtxo {
-    address: String,
-    txid: String,
-    output_index: u32,
-    script: String,
-    satoshis: u64,
-    height: block::Height,
-}
-
-impl IndexedUtxo {
-    fn into_output(
-        self,
-        network: &Network,
-        requested: &HashSet<TransparentAddress>,
-    ) -> Result<AddressUtxo, BackendError> {
-        let address = TransparentAddress::parse(&self.address, network)
-            .map_err(|_| BackendError::Unexpected("invalid indexed output address".into()))?;
-        if !requested.contains(&address) {
-            return Err(BackendError::Unexpected("node returned an unrequested address".into()));
+) -> Result<AddressUtxo, BackendError> {
+    let (address, hash, index, lock_script, zatoshis, height) = utxo.into_parts();
+    let value = Amount::try_from(zatoshis)?;
+    let (address, output) = match address {
+        UtxoAddress::Transparent(address) => (
+            TransparentAddress::Legacy(address),
+            AddressUtxoOutput::Legacy(transparent::Output { value, lock_script }),
+        ),
+        UtxoAddress::Pq(address) => {
+            if !lock_script.as_raw_bytes().is_empty() || address.network_kind() != network.kind() {
+                return Err(BackendError::Unexpected(
+                    "PQ output has an unexpected network or legacy script".into(),
+                ));
+            }
+            let coin = address.lock();
+            let lock = PqLock {
+                format: coin.parameters.format(),
+                scheme: coin.parameters.scheme(),
+                commitment: coin.commitment,
+            };
+            (TransparentAddress::pq(network, lock), AddressUtxoOutput::Pq { value, lock })
         }
-        let hash = self
-            .txid
-            .parse()
-            .map_err(|_| BackendError::Unexpected("invalid indexed output txid".into()))?;
-        let value = Amount::try_from(self.satoshis)?;
-        let output = match address {
-            TransparentAddress::Pq { lock, .. } if self.script.is_empty() => {
-                AddressUtxoOutput::Pq { value, lock }
-            }
-            TransparentAddress::Pq { .. } => {
-                return Err(BackendError::Unexpected("PQ output carries a legacy script".into()));
-            }
-            TransparentAddress::Legacy(_) => {
-                let script = hex::decode(self.script)
-                    .map_err(|_| BackendError::Unexpected("invalid legacy output script".into()))?;
-                AddressUtxoOutput::Legacy(transparent::Output {
-                    value,
-                    lock_script: transparent::Script::new(&script),
-                })
-            }
-        };
-        Ok(AddressUtxo {
-            address,
-            outpoint: transparent::OutPoint { hash, index: self.output_index },
-            output,
-            height: self.height,
-        })
+    };
+    if !requested.contains(&address) {
+        return Err(BackendError::Unexpected("node returned an unrequested address".into()));
     }
+    Ok(AddressUtxo {
+        address,
+        output,
+        outpoint: transparent::OutPoint { hash, index: index.index() },
+        height,
+    })
 }

@@ -26,30 +26,18 @@ all = { level = "warn", priority = -1 }
 blake3 = "1.8.7"
 ed25519-zebra = "4.2.0"
 tonic-reflection = "0.14.6"
-zakura-chain = "16.1.0"
-zakura-network = "19.0.0"
-zakura-rpc = "19.0.0"
-zakura-state = "19.0.0"
-zakura-test = "4.1.0"
-zakurad = { package = "zakura", version = "1.9.0", default-features = false }
-zakura-node-services = "6.0.0"
-# Zakura 1.9.0 pulls in zakura-mempool 0.1.0, which asks for `zakura-script = "^5.0.8"` but
-# uses `zakura_script::standard`, a module that only exists from 5.1.0. A resolve that picks
-# 5.0.8 fails to compile, so Cargo.lock pins zakura-script to 5.1.0. Keep that pin until
-# zakura-mempool raises its own requirement. ztreamer does not use zakura-script directly.
-# zakura's own pin of this crate. Keep it equal to the `sapling-crypto` line in zakura's
-# Cargo.toml at the release above: a second version makes `sapling_crypto::Node` in the state
-# responses a different type from ours, and the workspace stops compiling.
-sapling-crypto = { package = "zakura-sapling-crypto", version = "=5.4.0" }
-# zakura's own pins of these crates. Keep them equal to the `incrementalmerkletree` and
-# `zcash_primitives` lines in zakura's Cargo.toml at the release above: a second version makes the
-# tree node and frontier types different from the zakura-chain types, and the workspace stops
-# compiling. `legacy-api` supplies `CommitmentTree::to_frontier`.
+# The address index and the v7 transaction reader must agree on typed PQ outputs.
+zakura-chain = { git = "https://github.com/zakura-core/zakura.git", rev = "44146b2965afe718e58d069330e9fd7036ffbef8", features = ["pq"] }
+zakura-network = { git = "https://github.com/zakura-core/zakura.git", rev = "44146b2965afe718e58d069330e9fd7036ffbef8" }
+zakura-rpc = { git = "https://github.com/zakura-core/zakura.git", rev = "44146b2965afe718e58d069330e9fd7036ffbef8" }
+zakura-state = { git = "https://github.com/zakura-core/zakura.git", rev = "44146b2965afe718e58d069330e9fd7036ffbef8" }
+zakura-test = { git = "https://github.com/zakura-core/zakura.git", rev = "44146b2965afe718e58d069330e9fd7036ffbef8" }
+zakurad = { git = "https://github.com/zakura-core/zakura.git", rev = "44146b2965afe718e58d069330e9fd7036ffbef8", package = "zakura", default-features = false, features = ["pq"] }
+zakura-node-services = { git = "https://github.com/zakura-core/zakura.git", rev = "44146b2965afe718e58d069330e9fd7036ffbef8" }
 incrementalmerkletree = { version = "0.8.2", features = ["legacy-api"] }
-# zakura's own pin of this crate, through `zakura-halo2-proofs` at the release above. A second version
-# makes `pallas::Base` a different type from the Orchard tree leaf, and the leaves stop compiling.
-pasta_curves = { package = "zakura-pasta-curves", version = "=5.4.0" }
-zcash_primitives = { package = "zakura-primitives", version = "=5.4.0" }
+sapling-crypto = { git = "https://github.com/zakura-core/common.git", rev = "b1904be7e9933d69cbb2a5744f5190d16bbb7fe7", package = "zakura-sapling-crypto" }
+pasta_curves = { git = "https://github.com/zakura-core/common.git", rev = "b1904be7e9933d69cbb2a5744f5190d16bbb7fe7", package = "zakura-pasta-curves" }
+zcash_primitives = { git = "https://github.com/zakura-core/common.git", rev = "b1904be7e9933d69cbb2a5744f5190d16bbb7fe7", package = "zakura-primitives" }
 
 [profile.ci-rust]
 inherits = "dev"

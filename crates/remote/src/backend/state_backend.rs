@@ -12,7 +12,6 @@ use zakura_chain::{
     serialization::ZcashSerialize as _,
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, Transaction, UnminedTx},
-    transparent,
 };
 use zakura_rpc::{
     client::{
@@ -23,8 +22,8 @@ use zakura_rpc::{
 };
 use zakura_state::HashOrHeight;
 use ztreamer_backend::{
-    AddressUtxo, AddressUtxoOutput, BackendError, BlockHandle, MinedTransaction, Rejection,
-    StandardFee, StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
+    AddressUtxo, BackendError, BlockHandle, MinedTransaction, Rejection, StandardFee, StateBackend,
+    Submission, Subtrees, TransparentAddress, TreeState,
 };
 
 use super::{
@@ -202,29 +201,15 @@ impl StateBackend for RemoteBackend {
         addresses: HashSet<TransparentAddress>,
     ) -> Result<Vec<AddressUtxo>, BackendError> {
         require_address_index(self.pq_address_index, &addresses)?;
-        if addresses.iter().any(TransparentAddress::is_pq) {
-            return super::pq_addresses::utxos(&self.node, &self.network, &addresses).await;
-        }
-        let addresses = addresses.iter().map(ToString::to_string).collect();
-        let request = GetAddressUtxosRequest::new(addresses, false);
+        let request =
+            GetAddressUtxosRequest::new(addresses.iter().map(ToString::to_string).collect(), false);
         let utxos = match self.node.get_address_utxos(&request).await.map_err(NodeCallError)? {
             GetAddressUtxosResponse::Utxos(utxos) => utxos,
             GetAddressUtxosResponse::UtxosAndChainInfo(object) => object.utxos().clone(),
         };
         utxos
             .iter()
-            .map(|utxo| {
-                let (address, hash, index, lock_script, zatoshis, height) = utxo.into_parts();
-                Ok(AddressUtxo {
-                    address: TransparentAddress::Legacy(address),
-                    outpoint: transparent::OutPoint { hash, index: index.index() },
-                    output: AddressUtxoOutput::Legacy(transparent::Output {
-                        value: Amount::try_from(zatoshis)?,
-                        lock_script,
-                    }),
-                    height,
-                })
-            })
+            .map(|utxo| super::pq_addresses::indexed_coin(utxo, &self.network, &addresses))
             .collect()
     }
 
