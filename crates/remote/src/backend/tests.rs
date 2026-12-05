@@ -28,21 +28,35 @@ use zakura_rpc::client::{
 };
 use zakura_test::vectors::{BLOCK_MAINNET_1_BYTES, BLOCK_MAINNET_2_BYTES};
 use ztreamer_backend::{
-    AddressUtxo, AddressUtxoOutput, Rejection, StateBackend, Submission, TransparentAddress,
+    AddressUtxo, AddressUtxoOutput, PqLock, Rejection, StateBackend, Submission, TransparentAddress,
 };
 
-/// The mainnet answers that `connect` and the tip reads need, for a node with tip `tip`.
-fn chain_reply(method: &str, tip: u32) -> Option<Reply> {
+/// The answers that `connect` and the tip reads need for a node on `network` with tip `tip`.
+fn chain_reply_for(network: &Network, method: &str, tip: u32) -> Option<Reply> {
     Some(match method {
         "getblockchaininfo" => {
             let mut info = serde_json::to_value(GetBlockchainInfoResponse::default()).unwrap();
+            info["chain"] = json!(network.bip70_network_name());
             info["blocks"] = json!(tip);
             Reply::Result(info)
         }
         "getblockcount" => Reply::Result(json!(tip)),
-        "getblockhash" => Reply::Result(json!(Network::Mainnet.genesis_hash().to_string())),
+        "getblockhash" => Reply::Result(json!(network.genesis_hash().to_string())),
         _ => return None,
     })
+}
+
+/// A mock node on `network` with tip `tip`. It answers other methods from `answer`.
+async fn mock_network(
+    network: Network,
+    tip: u32,
+    answer: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static,
+) -> MockNode {
+    MockNode::start(move |_, seen| {
+        let (method, params) = (seen.body["method"].as_str().unwrap(), &seen.body["params"]);
+        chain_reply_for(&network, method, tip).unwrap_or_else(|| answer(method, params))
+    })
+    .await
 }
 
 /// A mock mainnet node with tip `tip`. It answers other methods from `answer`.
@@ -50,16 +64,16 @@ async fn mainnet(
     tip: u32,
     answer: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static,
 ) -> MockNode {
-    MockNode::start(move |_, seen| {
-        let (method, params) = (seen.body["method"].as_str().unwrap(), &seen.body["params"]);
-        chain_reply(method, tip).unwrap_or_else(|| answer(method, params))
-    })
-    .await
+    mock_network(Network::Mainnet, tip, answer).await
+}
+
+async fn connect_backend(mock: &MockNode, network: Network) -> RemoteBackend {
+    let node = ZakuraClient::new(RpcClient::new(mock.config()).unwrap());
+    RemoteBackend::connect(node, network).await.unwrap()
 }
 
 async fn backend(mock: &MockNode) -> RemoteBackend {
-    let node = ZakuraClient::new(RpcClient::new(mock.config()).unwrap());
-    RemoteBackend::connect(node, Network::Mainnet).await.unwrap()
+    connect_backend(mock, Network::Mainnet).await
 }
 
 fn block_1() -> Block {
@@ -448,4 +462,139 @@ async fn standard_fee_without_the_method_is_unimplemented() {
         mainnet(1, |_, _| Reply::Error { code: RpcCode::METHOD_NOT_FOUND, message: "nope" }).await;
     let error = backend(&mock).await.standard_fee().await.unwrap_err();
     assert!(matches!(error, BackendError::Unimplemented(_)), "{error}");
+}
+
+#[tokio::test]
+async fn indexed_regtest_serves_mixed_legacy_and_pq_transparent_queries() {
+    let network = Network::new_regtest(Default::default());
+    let legacy = TransparentAddress::Legacy(transparent::Address::from_pub_key_hash(
+        network.t_addr_kind(),
+        [0x11; 20],
+    ));
+    let lock = PqLock::new(0, 1, [7; 32]).unwrap();
+    let pq = TransparentAddress::pq(&network, lock);
+    let txid = block_1().transactions[0].hash();
+
+    let mock = mock_network(network.clone(), 5, move |method, _| match method {
+        "getaddressbalance" => Reply::Result(json!({"balance": 8_500, "received": 8_500})),
+        "getaddresstxids" => Reply::Result(json!([txid.to_string()])),
+        "getaddressutxos" => Reply::Result(json!([
+            {
+                "address": legacy.to_string(), "txid": txid.to_string(),
+                "outputIndex": 0, "script": "51", "satoshis": 3_500, "height": 2
+            },
+            {
+                "address": pq.to_string(), "txid": txid.to_string(),
+                "outputIndex": 3, "script": "", "satoshis": 5_000, "height": 2
+            }
+        ])),
+        _ => Reply::Close,
+    })
+    .await;
+
+    let backend = connect_backend(&mock, network).await;
+    assert!(backend.supports_pq_transparent());
+    assert_eq!(
+        backend.address_transaction_ids(pq, block::Height(1)..=block::Height(5)).await.unwrap(),
+        [txid]
+    );
+    let mixed = HashSet::from([legacy, pq]);
+    assert_eq!(
+        backend.address_balance(mixed.clone()).await.unwrap(),
+        Amount::<NonNegative>::try_from(8_500_u64).unwrap()
+    );
+    assert_eq!(
+        backend.address_utxos(mixed).await.unwrap(),
+        [
+            AddressUtxo {
+                address: legacy,
+                outpoint: transparent::OutPoint { hash: txid, index: 0 },
+                output: AddressUtxoOutput::Legacy(transparent::Output {
+                    value: Amount::try_from(3_500_u64).unwrap(),
+                    lock_script: transparent::Script::new(&[0x51]),
+                }),
+                height: block::Height(2),
+            },
+            AddressUtxo {
+                address: pq,
+                outpoint: transparent::OutPoint { hash: txid, index: 3 },
+                output: AddressUtxoOutput::Pq { value: Amount::try_from(5_000_u64).unwrap(), lock },
+                height: block::Height(2),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn non_indexed_regtest_rejects_pq_queries_and_propagates_transport_errors() {
+    let network = Network::new_regtest(Default::default());
+    let pq = TransparentAddress::pq(&network, PqLock::new(0, 1, [9; 32]).unwrap());
+
+    let mock = mock_network(network.clone(), 5, |method, _| match method {
+        "getaddressbalance" => {
+            Reply::Error { code: RpcCode::INVALID_ADDRESS_OR_KEY, message: "Invalid address" }
+        }
+        _ => Reply::Close,
+    })
+    .await;
+    let backend = connect_backend(&mock, network.clone()).await;
+    assert!(!backend.supports_pq_transparent());
+    let after_connect = mock.seen().len();
+    assert!(matches!(
+        backend.address_transaction_ids(pq, block::Height(1)..=block::Height(5)).await.unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
+    assert!(matches!(
+        backend.address_balance(HashSet::from([pq])).await.unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
+    assert!(matches!(
+        backend.address_utxos(HashSet::from([pq])).await.unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
+    assert_eq!(mock.seen().len(), after_connect);
+
+    let failing = mock_network(network.clone(), 5, |_, _| Reply::Close).await;
+    let node = ZakuraClient::new(RpcClient::new(failing.config()).unwrap());
+    assert!(matches!(
+        RemoteBackend::connect(node, network).await.unwrap_err(),
+        RemoteConnectError::Rpc(_)
+    ));
+}
+
+#[tokio::test]
+async fn malformed_pq_utxos_are_rejected_as_unexpected() {
+    let network = Network::new_regtest(Default::default());
+    let requested = TransparentAddress::pq(&network, PqLock::new(0, 1, [3; 32]).unwrap());
+    let unrequested = TransparentAddress::pq(&network, PqLock::new(0, 1, [4; 32]).unwrap());
+    let txid = block_1().transactions[0].hash().to_string();
+
+    for (address, script) in [(requested, "51"), (unrequested, "")] {
+        let utxo = json!([{
+            "address": address.to_string(), "txid": txid,
+            "outputIndex": 1, "script": script, "satoshis": 100, "height": 2
+        }]);
+        let mock = mock_network(network.clone(), 5, move |method, _| match method {
+            "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
+            "getaddressutxos" => Reply::Result(utxo.clone()),
+            _ => Reply::Close,
+        })
+        .await;
+        let backend = connect_backend(&mock, network.clone()).await;
+        let error = backend.address_utxos(HashSet::from([requested])).await.unwrap_err();
+        assert!(matches!(error, BackendError::Unexpected(_)), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn mainnet_and_testnet_skip_pq_probe_under_provisional_policy() {
+    for network in [Network::Mainnet, Network::new_default_testnet()] {
+        let mock = mock_network(network.clone(), 5, |_, _| Reply::Close).await;
+        let backend = connect_backend(&mock, network.clone()).await;
+        assert!(!backend.supports_pq_transparent(), "{network}");
+        assert!(
+            !mock.seen().iter().any(|seen| seen.body["method"] == "getaddressbalance"),
+            "{network} should not send a probe RPC",
+        );
+    }
 }

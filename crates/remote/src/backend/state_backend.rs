@@ -12,24 +12,24 @@ use zakura_chain::{
     serialization::ZcashSerialize as _,
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, Transaction, UnminedTx},
-    transparent,
 };
 use zakura_rpc::{
     client::{
         GetAddressBalanceRequest, GetAddressTxIdsRequest, GetAddressUtxosResponse,
         GetRawMempoolResponse,
     },
-    methods::{GetAddressUtxosRequest, UtxoAddress},
+    methods::GetAddressUtxosRequest,
 };
 use zakura_state::HashOrHeight;
 use ztreamer_backend::{
-    AddressUtxo, AddressUtxoOutput, BackendError, BlockHandle, MinedTransaction, Rejection,
-    StandardFee, StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
+    AddressUtxo, BackendError, BlockHandle, MinedTransaction, Rejection, StandardFee, StateBackend,
+    Submission, Subtrees, TransparentAddress, TreeState,
 };
 
 use super::{
     RemoteBackend,
     error::NodeCallError,
+    pq_addresses,
     rpc_tree::RpcTree,
     shielded_pool::{IronwoodPool, OrchardPool, SaplingPool},
 };
@@ -41,6 +41,10 @@ const MEMPOOL_FETCHES: usize = 16;
 impl StateBackend for RemoteBackend {
     fn network(&self) -> Network {
         self.network.clone()
+    }
+
+    fn supports_pq_transparent(&self) -> bool {
+        self.pq_address_index
     }
 
     async fn tip_height(&self) -> Result<Option<block::Height>, BackendError> {
@@ -149,7 +153,7 @@ impl StateBackend for RemoteBackend {
         address: TransparentAddress,
         heights: RangeInclusive<block::Height>,
     ) -> Result<Vec<transaction::Hash>, BackendError> {
-        reject_pq_addresses(std::iter::once(&address))?;
+        require_address_index(self.pq_address_index, std::iter::once(&address))?;
         // The node reads an end of 0 as the tip. The genesis block is not in the address index,
         // so a range that ends at it has no transactions.
         if heights.end().0 == 0 {
@@ -185,7 +189,7 @@ impl StateBackend for RemoteBackend {
         &self,
         addresses: HashSet<TransparentAddress>,
     ) -> Result<Amount<NonNegative>, BackendError> {
-        reject_pq_addresses(&addresses)?;
+        require_address_index(self.pq_address_index, &addresses)?;
         let request =
             GetAddressBalanceRequest::new(addresses.iter().map(ToString::to_string).collect());
         Ok(Amount::try_from(
@@ -197,32 +201,16 @@ impl StateBackend for RemoteBackend {
         &self,
         addresses: HashSet<TransparentAddress>,
     ) -> Result<Vec<AddressUtxo>, BackendError> {
-        reject_pq_addresses(&addresses)?;
-        let addresses = addresses.iter().map(ToString::to_string).collect();
-        let request = GetAddressUtxosRequest::new(addresses, false);
+        require_address_index(self.pq_address_index, &addresses)?;
+        let request =
+            GetAddressUtxosRequest::new(addresses.iter().map(ToString::to_string).collect(), false);
         let utxos = match self.node.get_address_utxos(&request).await.map_err(NodeCallError)? {
             GetAddressUtxosResponse::Utxos(utxos) => utxos,
             GetAddressUtxosResponse::UtxosAndChainInfo(object) => object.utxos().clone(),
         };
         utxos
             .iter()
-            .map(|utxo| {
-                let (address, hash, index, lock_script, zatoshis, height) = utxo.into_parts();
-                let UtxoAddress::Transparent(address) = address else {
-                    return Err(BackendError::Unexpected(format!(
-                        "remote zakura returned a PQ UTXO for a legacy address query: {address:?}"
-                    )));
-                };
-                Ok(AddressUtxo {
-                    address: TransparentAddress::Legacy(address),
-                    outpoint: transparent::OutPoint { hash, index: index.index() },
-                    output: AddressUtxoOutput::Legacy(transparent::Output {
-                        value: Amount::try_from(zatoshis)?,
-                        lock_script,
-                    }),
-                    height,
-                })
-            })
+            .map(|utxo| pq_addresses::indexed_coin(utxo, &self.network, &addresses))
             .collect()
     }
 
@@ -303,12 +291,13 @@ impl StateBackend for RemoteBackend {
     }
 }
 
-fn reject_pq_addresses<'a>(
+fn require_address_index<'a>(
+    available: bool,
     addresses: impl IntoIterator<Item = &'a TransparentAddress>,
 ) -> Result<(), BackendError> {
-    if addresses.into_iter().any(TransparentAddress::is_pq) {
+    if !available && addresses.into_iter().any(TransparentAddress::is_pq) {
         return Err(BackendError::Unimplemented(
-            "remote Zakura does not yet index post-quantum transparent addresses".into(),
+            "remote Zakura does not index post-quantum transparent addresses".into(),
         ));
     }
     Ok(())
