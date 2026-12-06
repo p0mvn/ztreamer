@@ -64,7 +64,14 @@ impl CompactService {
         });
         // The index streams linked headers under its existing range concurrency limit.
         // Fetch each full block by that hash, including when the node is ahead of the index.
-        let mut headers = self.range_as::<RecordHeader, _>(range, Ok).await?;
+        // A pinned end above this server's tip is a chain change the client retries.
+        let mut headers = self.range_as::<RecordHeader, _>(range, Ok).await.map_err(|status| {
+            if status.code() == tonic::Code::OutOfRange {
+                Status::aborted(status.message())
+            } else {
+                status
+            }
+        })?;
         let backend = self.backend.clone();
         let (sender, receiver) = mpsc::channel(1);
         let producer = async move {
@@ -76,13 +83,8 @@ impl CompactService {
                         headers.next().await.transpose()?.ok_or_else(|| {
                             Status::aborted("Bonsai history boundary is unavailable")
                         })?;
-                    let rows =
-                        indexed_rows(&*backend, lock, heights, boundary.hash, &mut unspent).await?;
-                    for row in rows {
-                        if sender.send(Ok(row)).await.is_err() {
-                            return Ok(());
-                        }
-                    }
+                    indexed_rows(&*backend, &sender, lock, heights, boundary.hash, &mut unspent)
+                        .await?;
                 }
                 while let Some(header) = headers.next().await.transpose()? {
                     if header.height == end && header.hash != end_hash {
@@ -123,19 +125,20 @@ impl CompactService {
     }
 }
 
-/// Returns the rows in `heights` from the node's address index, in chain order, and leaves the
-/// receiver's unspent coins in `unspent`. Aborts unless the node's block at the end of `heights` is
+/// Sends the rows in `heights` from the node's address index, in chain order, and leaves the
+/// receiver's unspent coins in `unspent`. The client keeps rows only if the stream ends without an
+/// error, so rows sent before an abort are safe. Aborts unless the node's block at the end of `heights` is
 /// `boundary` both before and after the read, and every indexed transaction is mined in `heights`.
 async fn indexed_rows(
     backend: &dyn StateBackend,
+    sender: &mpsc::Sender<Result<proto::RawTransaction, Status>>,
     lock: PqLock,
     heights: RangeInclusive<block::Height>,
     boundary: block::Hash,
     unspent: &mut HashSet<OutPoint>,
-) -> Result<Vec<proto::RawTransaction>, Status> {
+) -> Result<(), Status> {
     check_boundary(backend, *heights.end(), boundary).await?;
     let address = TransparentAddress::pq(&backend.network(), lock);
-    let mut rows = Vec::new();
     for id in backend.address_transaction_ids(address, heights.clone()).await? {
         let mined = backend
             .transaction(id)
@@ -148,11 +151,14 @@ async fn indexed_rows(
                 .transaction
                 .zcash_serialize_to_vec()
                 .map_err(|error| Status::internal(error.to_string()))?;
-            rows.push(proto::RawTransaction { height: u64::from(mined.height.0), data });
+            let row = proto::RawTransaction { height: u64::from(mined.height.0), data };
+            if sender.send(Ok(row)).await.is_err() {
+                // The client went away; the caller stops on `sender.closed()`.
+                return Ok(());
+            }
         }
     }
-    check_boundary(backend, *heights.end(), boundary).await?;
-    Ok(rows)
+    check_boundary(backend, *heights.end(), boundary).await
 }
 
 /// Aborts unless the node's best-chain block at `height` is `hash`.
@@ -325,6 +331,11 @@ mod tests {
         let mut stale =
             client.get_pq_receiver_history(request(unused, wrong)).await.unwrap().into_inner();
         assert_eq!(stale.message().await.unwrap_err().code(), tonic::Code::Aborted);
+        // A pin above this server's tip, say from another server, is a chain change.
+        let mut ahead = request(unused, pin);
+        ahead.range.as_mut().unwrap().end.as_mut().unwrap().height = 3;
+        let error = client.get_pq_receiver_history(ahead).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Aborted);
         drop(client);
         server.stop().await;
     }
@@ -423,18 +434,14 @@ mod tests {
             rows
         }
 
-        /// Serves this chain with `node` built from its blocks, then returns the reply to a
-        /// history request for `start..=end` pinned to this chain.
-        async fn history(
+        /// A service over this chain whose node is `node`, built from the chain's blocks.
+        async fn serve(
             &self,
             node: impl FnOnce(crate::test_utils::NodeBlocks) -> crate::test_utils::NodeBlocks,
-            start: u32,
-            end: u32,
-        ) -> Result<Vec<proto::RawTransaction>, Status> {
-            use crate::test_utils::{EphemeralService, LocalServer, NodeBlocks, range};
+        ) -> crate::test_utils::EphemeralService {
+            use crate::test_utils::{EphemeralService, NodeBlocks};
             use std::sync::Arc;
             use ztreamer_chain::{codec::TreeSizes, parser::parse_block, types::RawIndexBlock};
-            use ztreamer_protocol::proto::compact_tx_streamer_client::CompactTxStreamerClient;
 
             let records: Vec<_> = self
                 .chain
@@ -453,11 +460,17 @@ mod tests {
                 .fold(NodeBlocks::default().with_pq_addresses(), |node, block| {
                     node.with_block(Arc::new(block), Default::default())
                 });
-            let ctx = EphemeralService::with_backend(&records, None, node(blocks)).await;
-            let server = LocalServer::serve(ctx.service.clone()).await;
-            let mut client =
-                CompactTxStreamerClient::connect(server.endpoint.clone()).await.unwrap();
-            let mut range = range(start, end);
+            EphemeralService::with_backend(&records, None, node(blocks)).await
+        }
+
+        /// The reply of `service` to a history request for `start..=end` pinned to this chain.
+        async fn history(
+            &self,
+            service: &CompactService,
+            start: u32,
+            end: u32,
+        ) -> Result<Vec<proto::RawTransaction>, Status> {
+            let mut range = crate::test_utils::range(start, end);
             range.end.as_mut().unwrap().hash = self.chain[end as usize].hash().0.to_vec();
             let request = proto::PqReceiverHistoryRequest {
                 receiver: Some(proto::PqOutputData {
@@ -467,54 +480,40 @@ mod tests {
                 }),
                 range: Some(range),
             };
-            let reply = async {
-                let mut stream = client.get_pq_receiver_history(request).await?.into_inner();
-                let mut rows = vec![];
-                while let Some(row) = stream.message().await? {
-                    rows.push(row);
-                }
-                Ok(rows)
-            }
-            .await;
-            drop(client);
-            server.stop().await;
-            reply
+            service.pq_receiver_history(request).await?.collect().await
         }
     }
 
     #[tokio::test]
     async fn indexed_prefix_and_scanned_tail_match_a_full_scan() {
         let chain = LongChain::new();
-        for (start, end) in [
-            (1, 159),
-            (5, 159),
-            (6, 159),
-            (21, 159),
-            (41, 159),
-            (59, 159),
-            (60, 159),
-            (61, 159),
-            (131, 159),
-            (151, 159),
-            (159, 159),
-            (1, 130),
-            (21, 130),
-            (1, 99),
-            (1, 100),
-            (1, 101),
+        let ctx = chain.serve(|node| node).await;
+        // The receipts at 5 and 20 are before 21..=159, so their spends are left out. The
+        // receipt at 5 is in the indexed prefix of 1..=159 and its spend at 130 is in the tail.
+        for (start, end, heights) in [
+            (1, 159, Some(&[5, 20, 40, 130, 150, 155][..])),
+            (5, 159, None),
+            (6, 159, None),
+            (21, 159, Some(&[150, 155][..])),
+            (41, 159, None),
+            (59, 159, None),
+            (60, 159, None),
+            (61, 159, None),
+            (131, 159, None),
+            (151, 159, None),
+            (159, 159, None),
+            (1, 130, None),
+            (21, 130, None),
+            (1, 99, None),
+            (1, 100, None),
+            (1, 101, None),
         ] {
-            let rows = chain.history(|node| node, start, end).await.unwrap();
+            let rows = chain.history(&ctx.service, start, end).await.unwrap();
             assert_eq!(rows, chain.scanned(start, end), "range {start}..={end}");
+            if let Some(heights) = heights {
+                assert_eq!(rows.iter().map(|row| row.height).collect::<Vec<_>>(), heights);
+            }
         }
-        // The receipts at 5 and 20 are before the range, so their spends are left out.
-        let rows = chain.history(|node| node, 21, 159).await.unwrap();
-        assert_eq!(rows.iter().map(|row| row.height).collect::<Vec<_>>(), [150, 155]);
-        // The receipt at 5 is in the indexed prefix and its spend at 130 is in the scanned tail.
-        let rows = chain.history(|node| node, 1, 159).await.unwrap();
-        assert_eq!(
-            rows.iter().map(|row| row.height).collect::<Vec<_>>(),
-            [5, 20, 40, 130, 150, 155]
-        );
     }
 
     #[tokio::test]
@@ -524,10 +523,8 @@ mod tests {
         let mut fork = vec![];
         ztreamer_chain::test_utils::grow_chain(&mut fork, 59, 1);
         let replaced = Arc::new(fork.pop().unwrap());
-        let error = chain
-            .history(|node| node.with_block(replaced, Default::default()), 1, 159)
-            .await
-            .unwrap_err();
+        let ctx = chain.serve(|node| node.with_block(replaced, Default::default())).await;
+        let error = chain.history(&ctx.service, 1, 159).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Aborted);
     }
 
@@ -537,10 +534,8 @@ mod tests {
         // The receipt at 150 is in the scanned tail, so an index that lists it for 1..=59 is
         // out of step with the node.
         let tail = chain.chain[150].transactions.last().unwrap().hash();
-        let error = chain
-            .history(|node| node.with_listed_pq_transactions(vec![tail]), 1, 159)
-            .await
-            .unwrap_err();
+        let ctx = chain.serve(|node| node.with_listed_pq_transactions(vec![tail])).await;
+        let error = chain.history(&ctx.service, 1, 159).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Aborted);
     }
 
