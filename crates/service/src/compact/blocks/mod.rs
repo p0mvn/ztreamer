@@ -1,6 +1,7 @@
 //! Block and block-range requests, served from the volatile head and the compact index. A
 //! block request by height above the visible tip is served from the node.
 
+mod bonsai;
 mod node;
 
 use std::sync::Arc;

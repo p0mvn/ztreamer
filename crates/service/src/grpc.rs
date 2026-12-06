@@ -20,6 +20,7 @@ impl CompactTxStreamer for CompactService {
     type GetBlockRangeStream = RpcStream<EncodedCompactBlock>;
     type GetBlockRangeNullifiersStream = RpcStream<EncodedCompactBlock>;
     type GetTaddressTxidsStream = RpcStream<proto::RawTransaction>;
+    type GetPqReceiverHistoryStream = RpcStream<proto::RawTransaction>;
     type GetTaddressTransactionsStream = RpcStream<proto::RawTransaction>;
     type GetMempoolTxStream = RpcStream<proto::CompactTx>;
     type GetMempoolStreamStream = RpcStream<proto::RawTransaction>;
@@ -135,6 +136,13 @@ impl CompactTxStreamer for CompactService {
         request: Request<proto::TransparentAddressBlockFilter>,
     ) -> Result<Response<Self::GetTaddressTransactionsStream>, Status> {
         Ok(Response::new(self.taddress_transactions(request.into_inner()).await?))
+    }
+
+    async fn get_pq_receiver_history(
+        &self,
+        request: Request<proto::PqReceiverHistoryRequest>,
+    ) -> Result<Response<Self::GetPqReceiverHistoryStream>, Status> {
+        Ok(Response::new(self.pq_receiver_history(request.into_inner()).await?))
     }
 
     async fn get_taddress_balance(

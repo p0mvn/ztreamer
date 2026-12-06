@@ -153,19 +153,32 @@ impl StateBackend for EmptyChain {
 /// A [`StateBackend`] whose node has full blocks by height that the index may not have, with
 /// the tree state after each of them. It answers every other request as [`EmptyChain`] does.
 #[derive(Clone, Debug, Default)]
-pub struct NodeBlocks(BTreeMap<block::Height, (BlockHandle, TreeState)>);
+pub struct NodeBlocks {
+    blocks: BTreeMap<block::Height, (BlockHandle, TreeState)>,
+    supports_pq: bool,
+}
 
 impl NodeBlocks {
+    /// Enables PQ address requests in this fixture.
+    pub const fn with_pq_addresses(mut self) -> Self {
+        self.supports_pq = true;
+        self
+    }
+
     /// Adds `block` at its coinbase height, and `trees`, the tree state after it.
     pub fn with_block(mut self, block: Arc<block::Block>, trees: TreeState) -> Self {
         let height = block.coinbase_height().expect("the block has a coinbase height");
-        self.0.insert(height, (block.into(), trees));
+        self.blocks.insert(height, (block.into(), trees));
         self
     }
 }
 
 #[tonic::async_trait]
 impl StateBackend for NodeBlocks {
+    fn supports_pq_transparent(&self) -> bool {
+        self.supports_pq
+    }
+
     fn network(&self) -> Network {
         EmptyChain.network()
     }
@@ -175,14 +188,18 @@ impl StateBackend for NodeBlocks {
     }
 
     async fn block(&self, hash: block::Hash) -> Result<Option<BlockHandle>, BackendError> {
-        EmptyChain.block(hash).await
+        Ok(self
+            .blocks
+            .values()
+            .find(|(block, _)| block.hash() == hash)
+            .map(|(block, _)| block.clone()))
     }
 
     async fn block_at_height(
         &self,
         height: block::Height,
     ) -> Result<Option<BlockHandle>, BackendError> {
-        Ok(self.0.get(&height).map(|(block, _)| block.clone()))
+        Ok(self.blocks.get(&height).map(|(block, _)| block.clone()))
     }
 
     async fn transaction(
@@ -193,7 +210,7 @@ impl StateBackend for NodeBlocks {
     }
 
     async fn tree_state(&self, hash: block::Hash) -> Result<TreeState, BackendError> {
-        let trees = self.0.values().find(|(block, _)| block.hash() == hash);
+        let trees = self.blocks.values().find(|(block, _)| block.hash() == hash);
         Ok(trees.map(|(_, trees)| trees.clone()).unwrap_or_default())
     }
 

@@ -63,6 +63,11 @@ impl std::fmt::Debug for CompactService {
 }
 
 impl CompactService {
+    fn supports_pq_receiver_history(&self) -> bool {
+        // A remote node can index NU8 while this binary cannot decode its full blocks.
+        zakura_chain::parameters::NU8_HAS_BRANCH_ID && self.backend.supports_pq_transparent()
+    }
+
     /// Serves chain state and node requests through any [`StateBackend`], at the generation of
     /// the newest snapshot in `snapshots`.
     pub fn with_backend(
@@ -201,6 +206,7 @@ impl CompactService {
             upgrade_height: next_upgrade.map_or(0, |(height, _)| u64::from(height.0)),
             lightwallet_protocol_version: "v0.6.0".to_owned(),
             pq_transparent_support: self.backend.supports_pq_transparent(),
+            pq_receiver_history_support: self.supports_pq_receiver_history(),
             ..Default::default()
         }
     }
