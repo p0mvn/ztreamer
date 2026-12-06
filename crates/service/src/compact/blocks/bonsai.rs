@@ -1,6 +1,7 @@
-//! Receiver history from full blocks on a single compact-index chain.
+//! Receiver history on a single compact-index chain: the node's address index below a short tail,
+//! then full blocks in the tail.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::RangeInclusive};
 
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
@@ -9,11 +10,16 @@ use tracing::Instrument;
 use zakura_chain::{
     block, serialization::ZcashSerialize, transaction::Transaction, transparent::OutPoint,
 };
-use ztreamer_backend::PqLock;
+use ztreamer_backend::{PqLock, StateBackend, TransparentAddress};
 use ztreamer_chain::codec::RecordHeader;
 use ztreamer_protocol::{RpcStream, proto};
 
 use crate::CompactService;
+
+/// Blocks at the end of a range that are scanned by hash. Rows below them come from the node's
+/// address index, which can only disagree with the requested chain if the node reorganizes deeper
+/// than this, twice, between the two boundary checks.
+const SCANNED_TAIL: u32 = 100;
 
 impl CompactService {
     pub(crate) async fn pq_receiver_history(
@@ -47,6 +53,15 @@ impl CompactService {
         if start > end || !range.pool_types.is_empty() {
             return Err(Status::invalid_argument("expected an ascending, unfiltered range"));
         }
+        let tail_start = start.max(end.saturating_sub(SCANNED_TAIL - 1));
+        let indexed =
+            (start < tail_start).then(|| block::Height(start)..=block::Height(tail_start - 1));
+        // The walk starts at the last indexed height, so its first header is the boundary that
+        // the tail is linked to.
+        range.start = Some(proto::BlockId {
+            height: u64::from(indexed.as_ref().map_or(start, |heights| heights.end().0)),
+            hash: vec![],
+        });
         // The index streams linked headers under its existing range concurrency limit.
         // Fetch each full block by that hash, including when the node is ahead of the index.
         let mut headers = self.range_as::<RecordHeader, _>(range, Ok).await?;
@@ -56,6 +71,19 @@ impl CompactService {
             let scan = async {
                 let mut unspent = HashSet::new();
                 let mut last = None;
+                if let Some(heights) = indexed {
+                    let boundary =
+                        headers.next().await.transpose()?.ok_or_else(|| {
+                            Status::aborted("Bonsai history boundary is unavailable")
+                        })?;
+                    let rows =
+                        indexed_rows(&*backend, lock, heights, boundary.hash, &mut unspent).await?;
+                    for row in rows {
+                        if sender.send(Ok(row)).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
                 while let Some(header) = headers.next().await.transpose()? {
                     if header.height == end && header.hash != end_hash {
                         return Err(Status::aborted("Bonsai history end block changed"));
@@ -92,6 +120,50 @@ impl CompactService {
         };
         tokio::spawn(producer.in_current_span());
         Ok(Box::pin(ReceiverStream::new(receiver)))
+    }
+}
+
+/// Returns the rows in `heights` from the node's address index, in chain order, and leaves the
+/// receiver's unspent coins in `unspent`. Aborts unless the node's block at the end of `heights` is
+/// `boundary` both before and after the read, and every indexed transaction is mined in `heights`.
+async fn indexed_rows(
+    backend: &dyn StateBackend,
+    lock: PqLock,
+    heights: RangeInclusive<block::Height>,
+    boundary: block::Hash,
+    unspent: &mut HashSet<OutPoint>,
+) -> Result<Vec<proto::RawTransaction>, Status> {
+    check_boundary(backend, *heights.end(), boundary).await?;
+    let address = TransparentAddress::pq(&backend.network(), lock);
+    let mut rows = Vec::new();
+    for id in backend.address_transaction_ids(address, heights.clone()).await? {
+        let mined = backend
+            .transaction(id)
+            .await?
+            .filter(|mined| heights.contains(&mined.height))
+            .ok_or_else(|| Status::aborted("Bonsai history transaction left the indexed range"))?;
+        // The index also lists spends of coins created before the range, which the reply omits.
+        if touches_receiver(&mined.transaction, lock, unspent)? {
+            let data = mined
+                .transaction
+                .zcash_serialize_to_vec()
+                .map_err(|error| Status::internal(error.to_string()))?;
+            rows.push(proto::RawTransaction { height: u64::from(mined.height.0), data });
+        }
+    }
+    check_boundary(backend, *heights.end(), boundary).await?;
+    Ok(rows)
+}
+
+/// Aborts unless the node's best-chain block at `height` is `hash`.
+async fn check_boundary(
+    backend: &dyn StateBackend,
+    height: block::Height,
+    hash: block::Hash,
+) -> Result<(), Status> {
+    match backend.block_at_height(height).await? {
+        Some(block) if block.hash() == hash => Ok(()),
+        _ => Err(Status::aborted("Bonsai history chain changed below the scanned tail")),
     }
 }
 
@@ -255,6 +327,221 @@ mod tests {
         assert_eq!(stale.message().await.unwrap_err().code(), tonic::Code::Aborted);
         drop(client);
         server.stop().await;
+    }
+
+    /// A v7 transaction that spends `inputs` and pays one Bonsai output to each commitment.
+    /// `salt` keeps otherwise equal transactions distinct.
+    fn bonsai_tx(inputs: Vec<OutPoint>, outputs: Vec<[u8; 32]>, salt: u32) -> Transaction {
+        use zakura_chain::{
+            parameters::NetworkUpgrade,
+            transaction::{LockTime, v7::V7Fields},
+            transparent,
+        };
+        Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: block::Height(1000 + salt),
+            inputs: vec![],
+            outputs: vec![],
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                pq_inputs: inputs
+                    .into_iter()
+                    .map(|outpoint| transparent::PqInput {
+                        outpoint,
+                        sequence: u32::MAX,
+                        unlock_script: transparent::Script::new(&[]),
+                    })
+                    .collect(),
+                pq_outputs: outputs
+                    .into_iter()
+                    .map(|commitment| transparent::PqOutput {
+                        value: 1u64.try_into().unwrap(),
+                        lock: transparent::PqLock {
+                            parameters: transparent::PqParameters::Bonsai,
+                            commitment,
+                        },
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// A 160-block chain with Bonsai payments to `[1; 32]` on both sides of the scanned tail of
+    /// a range that ends at 159, and the node and index that serve it.
+    struct LongChain {
+        chain: Vec<zakura_chain::block::Block>,
+        lock: PqLock,
+    }
+
+    impl LongChain {
+        fn new() -> Self {
+            use std::sync::Arc;
+            let lock = PqLock::new(0, 1, [1; 32]).unwrap();
+            let point = |tx: &Transaction| OutPoint { hash: tx.hash(), index: 0 };
+            let mut chain = vec![];
+            ztreamer_chain::test_utils::grow_chain(&mut chain, 159, 0);
+            let early = bonsai_tx(vec![], vec![lock.commitment], 1);
+            let late_spend = bonsai_tx(vec![point(&early)], vec![[2; 32]], 2);
+            let short = bonsai_tx(vec![], vec![lock.commitment], 3);
+            let short_spend = bonsai_tx(vec![point(&short)], vec![], 4);
+            let other = bonsai_tx(vec![], vec![[2; 32]], 5);
+            // Spends and pays the lock in one transaction.
+            let tail = bonsai_tx(vec![], vec![lock.commitment], 6);
+            let both = bonsai_tx(vec![point(&tail)], vec![lock.commitment], 7);
+            for (height, tx) in [
+                (5, early),
+                (10, other),
+                (20, short),
+                (40, short_spend),
+                (130, late_spend),
+                (150, tail),
+                (155, both),
+            ] {
+                chain[height].transactions.push(Arc::new(tx));
+            }
+            Self { chain, lock }
+        }
+
+        /// The rows of the full-block scan that served every range before the index prefix.
+        fn scanned(&self, start: u32, end: u32) -> Vec<proto::RawTransaction> {
+            let mut unspent = HashSet::new();
+            let mut rows = vec![];
+            for block in &self.chain[start as usize..=end as usize] {
+                for tx in &block.transactions {
+                    if touches_receiver(tx, self.lock, &mut unspent).unwrap() {
+                        rows.push(proto::RawTransaction {
+                            height: u64::from(block.coinbase_height().unwrap().0),
+                            data: tx.zcash_serialize_to_vec().unwrap(),
+                        });
+                    }
+                }
+            }
+            rows
+        }
+
+        /// Serves this chain with `node` built from its blocks, then returns the reply to a
+        /// history request for `start..=end` pinned to this chain.
+        async fn history(
+            &self,
+            node: impl FnOnce(crate::test_utils::NodeBlocks) -> crate::test_utils::NodeBlocks,
+            start: u32,
+            end: u32,
+        ) -> Result<Vec<proto::RawTransaction>, Status> {
+            use crate::test_utils::{EphemeralService, LocalServer, NodeBlocks, range};
+            use std::sync::Arc;
+            use ztreamer_chain::{codec::TreeSizes, parser::parse_block, types::RawIndexBlock};
+            use ztreamer_protocol::proto::compact_tx_streamer_client::CompactTxStreamerClient;
+
+            let records: Vec<_> = self
+                .chain
+                .iter()
+                .map(|block| {
+                    parse_block(&RawIndexBlock::try_from(block).unwrap())
+                        .unwrap()
+                        .into_record(TreeSizes::default())
+                        .unwrap()
+                })
+                .collect();
+            let blocks = self
+                .chain
+                .iter()
+                .cloned()
+                .fold(NodeBlocks::default().with_pq_addresses(), |node, block| {
+                    node.with_block(Arc::new(block), Default::default())
+                });
+            let ctx = EphemeralService::with_backend(&records, None, node(blocks)).await;
+            let server = LocalServer::serve(ctx.service.clone()).await;
+            let mut client =
+                CompactTxStreamerClient::connect(server.endpoint.clone()).await.unwrap();
+            let mut range = range(start, end);
+            range.end.as_mut().unwrap().hash = self.chain[end as usize].hash().0.to_vec();
+            let request = proto::PqReceiverHistoryRequest {
+                receiver: Some(proto::PqOutputData {
+                    format: u32::from(self.lock.format),
+                    scheme: u32::from(self.lock.scheme),
+                    commitment: self.lock.commitment.to_vec(),
+                }),
+                range: Some(range),
+            };
+            let reply = async {
+                let mut stream = client.get_pq_receiver_history(request).await?.into_inner();
+                let mut rows = vec![];
+                while let Some(row) = stream.message().await? {
+                    rows.push(row);
+                }
+                Ok(rows)
+            }
+            .await;
+            drop(client);
+            server.stop().await;
+            reply
+        }
+    }
+
+    #[tokio::test]
+    async fn indexed_prefix_and_scanned_tail_match_a_full_scan() {
+        let chain = LongChain::new();
+        for (start, end) in [
+            (1, 159),
+            (5, 159),
+            (6, 159),
+            (21, 159),
+            (41, 159),
+            (59, 159),
+            (60, 159),
+            (61, 159),
+            (131, 159),
+            (151, 159),
+            (159, 159),
+            (1, 130),
+            (21, 130),
+            (1, 99),
+            (1, 100),
+            (1, 101),
+        ] {
+            let rows = chain.history(|node| node, start, end).await.unwrap();
+            assert_eq!(rows, chain.scanned(start, end), "range {start}..={end}");
+        }
+        // The receipts at 5 and 20 are before the range, so their spends are left out.
+        let rows = chain.history(|node| node, 21, 159).await.unwrap();
+        assert_eq!(rows.iter().map(|row| row.height).collect::<Vec<_>>(), [150, 155]);
+        // The receipt at 5 is in the indexed prefix and its spend at 130 is in the scanned tail.
+        let rows = chain.history(|node| node, 1, 159).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.height).collect::<Vec<_>>(),
+            [5, 20, 40, 130, 150, 155]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_different_node_block_at_the_boundary_aborts() {
+        use std::sync::Arc;
+        let chain = LongChain::new();
+        let mut fork = vec![];
+        ztreamer_chain::test_utils::grow_chain(&mut fork, 59, 1);
+        let replaced = Arc::new(fork.pop().unwrap());
+        let error = chain
+            .history(|node| node.with_block(replaced, Default::default()), 1, 159)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Aborted);
+    }
+
+    #[tokio::test]
+    async fn an_indexed_transaction_outside_the_prefix_aborts() {
+        let chain = LongChain::new();
+        // The receipt at 150 is in the scanned tail, so an index that lists it for 1..=59 is
+        // out of step with the node.
+        let tail = chain.chain[150].transactions.last().unwrap().hash();
+        let error = chain
+            .history(|node| node.with_listed_pq_transactions(vec![tail]), 1, 159)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Aborted);
     }
 
     #[test]

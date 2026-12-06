@@ -151,17 +151,27 @@ impl StateBackend for EmptyChain {
 }
 
 /// A [`StateBackend`] whose node has full blocks by height that the index may not have, with
-/// the tree state after each of them. It answers every other request as [`EmptyChain`] does.
+/// the tree state after each of them. With PQ addresses enabled, it finds mined transactions and
+/// answers PQ address transaction ids as Zakura's address index does. It answers every other
+/// request as [`EmptyChain`] does.
 #[derive(Clone, Debug, Default)]
 pub struct NodeBlocks {
     blocks: BTreeMap<block::Height, (BlockHandle, TreeState)>,
     supports_pq: bool,
+    listed_pq_transactions: Option<Vec<transaction::Hash>>,
 }
 
 impl NodeBlocks {
     /// Enables PQ address requests in this fixture.
     pub const fn with_pq_addresses(mut self) -> Self {
         self.supports_pq = true;
+        self
+    }
+
+    /// Answers every PQ address transaction id request with `ids`, as an index that is out of
+    /// step with the node's blocks would.
+    pub fn with_listed_pq_transactions(mut self, ids: Vec<transaction::Hash>) -> Self {
+        self.listed_pq_transactions = Some(ids);
         self
     }
 
@@ -206,7 +216,10 @@ impl StateBackend for NodeBlocks {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<MinedTransaction>, BackendError> {
-        EmptyChain.transaction(hash).await
+        Ok(self.blocks.iter().find_map(|(height, (block, _))| {
+            let transaction = block.transactions().find(|tx| tx.hash() == hash)?;
+            Some(MinedTransaction { transaction, height: *height })
+        }))
     }
 
     async fn tree_state(&self, hash: block::Hash) -> Result<TreeState, BackendError> {
@@ -243,7 +256,40 @@ impl StateBackend for NodeBlocks {
         address: TransparentAddress,
         heights: RangeInclusive<block::Height>,
     ) -> Result<Vec<transaction::Hash>, BackendError> {
-        EmptyChain.address_transaction_ids(address, heights).await
+        let TransparentAddress::Pq { lock, .. } = address else {
+            return EmptyChain.address_transaction_ids(address, heights).await;
+        };
+        if let Some(ids) = &self.listed_pq_transactions {
+            return Ok(ids.clone());
+        }
+        // Coins paid to the lock from genesis on, so spends of coins created before the range
+        // are listed too.
+        let mut coins = HashSet::new();
+        let mut ids = Vec::new();
+        for (height, (block, _)) in self.blocks.range(..=*heights.end()) {
+            for tx in block.transactions() {
+                let mut touched = false;
+                for input in tx.pq_inputs() {
+                    touched |= coins.contains(&input.outpoint);
+                }
+                for (index, coin) in tx.pq_outputs().iter().enumerate() {
+                    if coin.lock.parameters.format() == lock.format
+                        && coin.lock.parameters.scheme() == lock.scheme
+                        && coin.lock.commitment == lock.commitment
+                    {
+                        let index = u32::try_from(tx.outputs().len() + index)
+                            .expect("test transactions have few outputs");
+                        coins
+                            .insert(zakura_chain::transparent::OutPoint { hash: tx.hash(), index });
+                        touched = true;
+                    }
+                }
+                if touched && heights.contains(height) {
+                    ids.push(tx.hash());
+                }
+            }
+        }
+        Ok(ids)
     }
 
     async fn address_balance(
