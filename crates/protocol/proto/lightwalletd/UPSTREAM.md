@@ -22,6 +22,8 @@ Local deviations:
   `GetAddressUtxosArg`. Backends without PQ indexing leave `pqTransparentSupport` false and
   `pq` unset, so legacy bytes match upstream.
 
+The GetPqReceiverHistory extension returns receipts and spends on the chain ending at the requested block hash. A stream error invalidates every row already sent.
+
 The diffs below report these local additions. Remove them from the diff output before you
 compare the remainder with upstream.
 
