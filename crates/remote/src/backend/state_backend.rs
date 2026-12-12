@@ -52,6 +52,21 @@ impl StateBackend for RemoteBackend {
         Ok(Some(self.node.get_block_count().await.map_err(NodeCallError)?))
     }
 
+    async fn header_at_height(&self, height: block::Height) -> Result<block::Header, BackendError> {
+        use zakura_chain::serialization::ZcashDeserialize;
+        let raw = self.node.get_block_header_raw(height).await.map_err(NodeCallError)?;
+        let mut bytes = raw.0.as_slice();
+        if bytes.len() > block::MAX_SERIALIZED_HEADER_BYTES {
+            return Err(BackendError::Unexpected("oversized header".into()));
+        }
+        let header = block::Header::zcash_deserialize(&mut bytes)
+            .map_err(|e| BackendError::Unexpected(e.to_string()))?;
+        if !bytes.is_empty() {
+            return Err(BackendError::Unexpected("trailing header data".into()));
+        }
+        Ok(header)
+    }
+
     async fn block(&self, hash: block::Hash) -> Result<Option<BlockHandle>, BackendError> {
         let Some(block) = self.fetch_block(HashOrHeight::Hash(hash)).await? else {
             return Ok(None);

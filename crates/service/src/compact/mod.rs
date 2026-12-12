@@ -21,6 +21,7 @@ use ztreamer_sync::head::ServingSnapshot;
 
 mod address;
 mod blocks;
+mod headers;
 mod mempool;
 mod tree;
 pub(crate) mod work_limit;

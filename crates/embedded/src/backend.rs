@@ -161,6 +161,15 @@ impl StateBackend for InProcessBackend {
         Ok(self.tip().await?.map(|(height, _)| height))
     }
 
+    async fn header_at_height(&self, height: block::Height) -> Result<block::Header, BackendError> {
+        match self.read(ReadRequest::BlockHeader(height.into())).await? {
+            ReadResponse::BlockHeader { header, height: actual, .. } if height == actual => {
+                Ok(*header)
+            }
+            _ => Err(unexpected("block header")),
+        }
+    }
+
     async fn block(&self, hash: block::Hash) -> Result<Option<BlockHandle>, BackendError> {
         match self.read(ReadRequest::Block(hash.into())).await? {
             ReadResponse::Block(block) => Ok(block),

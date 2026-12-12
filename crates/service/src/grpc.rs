@@ -17,6 +17,22 @@ const MAX_BALANCE_STREAM_ADDRESSES: usize = 10_000;
 
 #[tonic::async_trait]
 impl CompactTxStreamer for CompactService {
+    type GetBlockHeaderRangeStream = RpcStream<proto::BlockHeader>;
+
+    async fn get_block_header_range(
+        &self,
+        request: Request<proto::BlockRange>,
+    ) -> Result<Response<Self::GetBlockHeaderRangeStream>, Status> {
+        Ok(Response::new(self.header_range(request.into_inner()).await?))
+    }
+
+    async fn get_consensus_branch_proof(
+        &self,
+        request: Request<proto::BlockId>,
+    ) -> Result<Response<proto::ConsensusBranchProof>, Status> {
+        Ok(Response::new(self.branch_proof(request.into_inner()).await?))
+    }
+
     type GetBlockRangeStream = RpcStream<EncodedCompactBlock>;
     type GetBlockRangeNullifiersStream = RpcStream<EncodedCompactBlock>;
     type GetTaddressTxidsStream = RpcStream<proto::RawTransaction>;

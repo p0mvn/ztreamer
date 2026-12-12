@@ -38,6 +38,11 @@ pub trait StateBackend: Send + Sync + 'static {
     /// The handle retains the embedded node's memory reservation until its last clone drops.
     async fn block(&self, hash: block::Hash) -> Result<Option<BlockHandle>, BackendError>;
 
+    /// Read only the header, in canonical chain order.
+    async fn header_at_height(&self, height: block::Height) -> Result<block::Header, BackendError> {
+        Err(BackendError::Unavailable(format!("header reads unavailable at {height:?}")))
+    }
+
     /// A full block from the best chain by height. `None` when the best chain has no block at
     /// `height`, for example above the tip. The handle retains the embedded node's memory
     /// reservation until its last clone drops.

@@ -41,6 +41,8 @@ pub enum Method {
     GetBlockCount,
     /// `getblockhash`.
     GetBlockHash,
+    /// `getblockheader`.
+    GetBlockHeader,
     /// `getblock`.
     GetBlock,
     /// `z_gettreestate`.
@@ -71,6 +73,7 @@ impl Method {
             Self::GetBlockchainInfo => "getblockchaininfo",
             Self::GetBlockCount => "getblockcount",
             Self::GetBlockHash => "getblockhash",
+            Self::GetBlockHeader => "getblockheader",
             Self::GetBlock => "getblock",
             Self::ZGetTreestate => "z_gettreestate",
             Self::ZGetSubtreesByIndex => "z_getsubtreesbyindex",
@@ -174,6 +177,11 @@ impl ZakuraClient {
         height: block::Height,
     ) -> Result<GetBlockHashResponse, RpcError> {
         self.call(Method::GetBlockHash, (height.0,)).await
+    }
+
+    /// Serialized best-chain header without transaction data.
+    pub async fn get_block_header_raw(&self, height: block::Height) -> Result<HexData, RpcError> {
+        self.call(Method::GetBlockHeader, (height.0.to_string(), false)).await
     }
 
     /// `getblock` with verbosity 0: the serialized block.
