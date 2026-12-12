@@ -26,13 +26,13 @@ all = { level = "warn", priority = -1 }
 blake3 = "1.8.7"
 ed25519-zebra = "4.2.0"
 tonic-reflection = "0.14.6"
-zakura-chain = { git = "https://github.com/zakura-core/zakura", rev = "e5d19587a782db3c8ff10507fa3179ecab45295f" }
-zakura-network = { git = "https://github.com/zakura-core/zakura", rev = "e5d19587a782db3c8ff10507fa3179ecab45295f" }
-zakura-rpc = { git = "https://github.com/zakura-core/zakura", rev = "e5d19587a782db3c8ff10507fa3179ecab45295f" }
-zakura-state = { git = "https://github.com/zakura-core/zakura", rev = "e5d19587a782db3c8ff10507fa3179ecab45295f" }
-zakura-test = { git = "https://github.com/zakura-core/zakura", rev = "e5d19587a782db3c8ff10507fa3179ecab45295f" }
-zakurad = { package = "zakura", git = "https://github.com/zakura-core/zakura", rev = "e5d19587a782db3c8ff10507fa3179ecab45295f", default-features = false }
-zakura-node-services = { git = "https://github.com/zakura-core/zakura", rev = "e5d19587a782db3c8ff10507fa3179ecab45295f" }
+zakura-chain = { git = "https://github.com/zakura-core/zakura", rev = "c6d7fa2029705f9002d91e944ec269dc369380c7" }
+zakura-network = { git = "https://github.com/zakura-core/zakura", rev = "c6d7fa2029705f9002d91e944ec269dc369380c7" }
+zakura-rpc = { git = "https://github.com/zakura-core/zakura", rev = "c6d7fa2029705f9002d91e944ec269dc369380c7" }
+zakura-state = { git = "https://github.com/zakura-core/zakura", rev = "c6d7fa2029705f9002d91e944ec269dc369380c7" }
+zakura-test = { git = "https://github.com/zakura-core/zakura", rev = "c6d7fa2029705f9002d91e944ec269dc369380c7" }
+zakurad = { package = "zakura", git = "https://github.com/zakura-core/zakura", rev = "c6d7fa2029705f9002d91e944ec269dc369380c7", default-features = false }
+zakura-node-services = { git = "https://github.com/zakura-core/zakura", rev = "c6d7fa2029705f9002d91e944ec269dc369380c7" }
 incrementalmerkletree = { version = "0.8.2", features = ["legacy-api"] }
 sapling-crypto = { version = "=7.0.0-alpha.8", package = "zakura-sapling-crypto" }
 pasta_curves = { version = "=7.0.0-alpha.8", package = "zakura-pasta-curves" }

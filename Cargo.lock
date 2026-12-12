@@ -4011,7 +4011,7 @@ dependencies = [
 [[package]]
 name = "zakura"
 version = "1.9.3"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "bytes",
  "chrono",
@@ -4133,7 +4133,7 @@ dependencies = [
 [[package]]
 name = "zakura-chain"
 version = "17.1.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "bech32",
  "bitflags",
@@ -4181,7 +4181,7 @@ dependencies = [
 [[package]]
 name = "zakura-consensus"
 version = "20.1.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "chrono",
  "futures",
@@ -4268,7 +4268,7 @@ dependencies = [
 [[package]]
 name = "zakura-header-chain"
 version = "6.0.1"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "chrono",
  "rayon",
@@ -4280,7 +4280,7 @@ dependencies = [
 [[package]]
 name = "zakura-jsonl-trace"
 version = "1.4.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "serde",
  "serde_json",
@@ -4318,7 +4318,7 @@ dependencies = [
 [[package]]
 name = "zakura-mempool"
 version = "0.3.1"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "chrono",
  "metrics",
@@ -4334,7 +4334,7 @@ dependencies = [
 [[package]]
 name = "zakura-mmr-tree"
 version = "0.1.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "blake2b_simd",
  "byteorder",
@@ -4344,7 +4344,7 @@ dependencies = [
 [[package]]
 name = "zakura-network"
 version = "20.0.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "bitflags",
  "blake2b_simd",
@@ -4382,7 +4382,7 @@ dependencies = [
 [[package]]
 name = "zakura-node-services"
 version = "7.0.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "serde",
  "tokio",
@@ -4512,7 +4512,7 @@ dependencies = [
 [[package]]
 name = "zakura-quic"
 version = "3.0.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "blake2b_simd",
  "bytes",
@@ -4579,7 +4579,7 @@ dependencies = [
 [[package]]
 name = "zakura-rpc"
 version = "22.0.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4636,7 +4636,7 @@ dependencies = [
 [[package]]
 name = "zakura-rt"
 version = "0.5.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "pin-project-lite",
  "rand 0.10.4",
@@ -4679,7 +4679,7 @@ dependencies = [
 [[package]]
 name = "zakura-script"
 version = "6.0.1"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "thiserror",
  "zakura-chain",
@@ -4755,7 +4755,7 @@ dependencies = [
 [[package]]
 name = "zakura-state"
 version = "20.1.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "blake2b_simd",
  "chrono",
@@ -4787,7 +4787,7 @@ dependencies = [
 [[package]]
 name = "zakura-test"
 version = "4.1.0"
-source = "git+https://github.com/zakura-core/zakura?rev=e5d19587a782db3c8ff10507fa3179ecab45295f#e5d19587a782db3c8ff10507fa3179ecab45295f"
+source = "git+https://github.com/zakura-core/zakura?rev=c6d7fa2029705f9002d91e944ec269dc369380c7#c6d7fa2029705f9002d91e944ec269dc369380c7"
 dependencies = [
  "eyre",
  "futures",

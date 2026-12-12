@@ -2,6 +2,7 @@
 use super::{
     BlockKey, CompactService, RpcStream, ensure_tip_ready, reorganized, work_limit::WorkClass,
 };
+use tokio_stream::StreamExt;
 use tonic::Status;
 use zakura_chain::{block, serialization::ZcashSerialize, transaction::branch_proof::BranchProof};
 use ztreamer_chain::codec::ProtobufBlockRecord;
@@ -65,13 +66,24 @@ impl CompactService {
             page.push(proto::BlockHeader { height: h.into(), header: encode(&header)? });
             previous = Some(hash);
         }
-        if previous != Some(expected) || self.canonical_header_hash(last).await? != expected {
+        if previous != Some(expected) {
             return Err(reorganized(last));
         }
-        Ok(Box::pin(tokio_stream::iter(page.into_iter().map(move |message| {
+        let service = self.clone();
+        // Check again when the final message is polled. A client must receive
+        // the complete requested page before checkpointing its contents.
+        Ok(Box::pin(tokio_stream::iter(page).then(move |message| {
             let _permit = &permit;
-            Ok(message)
-        }))))
+            let service = service.clone();
+            async move {
+                if message.height == u64::from(last)
+                    && service.canonical_header_hash(last).await? != expected
+                {
+                    return Err(reorganized(last));
+                }
+                Ok(message)
+            }
+        })))
     }
 
     /// Return evidence only for the exact requested canonical block.
