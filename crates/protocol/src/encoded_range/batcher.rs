@@ -76,7 +76,7 @@ impl EncodedBlockBatcher {
 
     /// Returns whether at least one complete frame is queued and ready to yield.
     #[must_use]
-    pub fn has_ready_frame(&self) -> bool {
+    pub const fn has_ready_frame(&self) -> bool {
         !self.frames.is_empty()
     }
 
