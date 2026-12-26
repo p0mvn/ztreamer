@@ -19,10 +19,7 @@ use eyre::{Result, WrapErr};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, Span, field::Empty};
 use zakura_chain::parameters::Network;
-use ztreamer_protocol::{
-    replicate::replicator_server::ReplicatorServer,
-    wire::compact_tx_streamer_server::CompactTxStreamerServer,
-};
+use ztreamer_protocol::{EncodedRangeServer, replicate::replicator_server::ReplicatorServer};
 use ztreamer_replicator::{RangeMetaFiller, ReplicatorService};
 use ztreamer_service::CompactService;
 use ztreamer_sync::head::{CanonicalBlockSource, HeadFollower, HeadSyncError};
@@ -157,7 +154,9 @@ impl Launcher {
             wallet,
         )
         .with_ping_enabled(self.config.servers.ping_very_insecure)
+        .with_pq_compact_support(self.config.servers.pq_compact_support)
         .with_work_limits(self.config.servers.limits.work)
+        .with_cache_config(self.config.servers.caches)
         .with_node_version(version);
         let caught_up = CaughtUp { follower, compact, head };
         Ok(if caught_up.reconcile(stage).await?.is_break() {
@@ -189,7 +188,7 @@ impl Launcher {
         let router = add_reflection(
             grpc_server
                 .add_service(health_service)
-                .add_service(CompactTxStreamerServer::new(compact))
+                .add_service(EncodedRangeServer::new(compact))
                 .add_service(ReplicatorServer::new(replicator)),
         )?;
 

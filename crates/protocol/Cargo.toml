@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-protocol"
-version = "0.4.3-nu8"
+version = "0.4.4"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -14,6 +14,7 @@ workspace = true
 test-utils = []
 
 [dependencies]
+http-body = "1"
 prost = "0.14.4"
 tonic = "0.14.6"
 tonic-prost = "0.14.6"

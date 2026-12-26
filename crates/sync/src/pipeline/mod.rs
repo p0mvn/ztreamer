@@ -19,7 +19,7 @@ use flow_control::{ReadAheadReceiver, ReadAheadSender};
 use zakura_chain::block::{self, Height};
 
 use ztreamer_chain::{
-    parser::CompactParseError,
+    parser::{CompactParseError, RawBlockParseError},
     types::{BlockAtHeightError, RawBlockError},
 };
 use ztreamer_index::{
@@ -137,6 +137,7 @@ pub struct PipelineConfig {
     pub source_segment_blocks: u32,
     pub max_source_bytes: usize,
     pub max_pending_bytes: usize,
+    /// Target write size. A batch can exceed it for one record or to finish a sealable range.
     pub max_batch_bytes: usize,
 }
 
@@ -201,6 +202,15 @@ impl From<BlockAtHeightError> for PipelineError {
             BlockAtHeightError::Height { expected, actual } => {
                 Self::SourceGap { expected, actual: Some(actual) }
             }
+        }
+    }
+}
+
+impl From<RawBlockParseError> for PipelineError {
+    fn from(error: RawBlockParseError) -> Self {
+        match error {
+            RawBlockParseError::Block(error) => error.into(),
+            RawBlockParseError::Parse(error) => error.into(),
         }
     }
 }

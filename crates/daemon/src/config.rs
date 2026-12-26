@@ -15,7 +15,7 @@ use eyre::{Result, WrapErr};
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use zakura_chain::parameters::Network;
 use ztreamer_index::index::Index;
-use ztreamer_service::WorkLimits;
+use ztreamer_service::{CacheConfig, WorkLimits};
 use ztreamer_sync::pipeline::PipelineConfig;
 
 use crate::{
@@ -114,18 +114,24 @@ pub struct ServerConfig {
     pub metrics_listen: SocketAddr,
     /// Answer Ping. Testing only.
     pub ping_very_insecure: bool,
+    /// Serve `CompactTx.pqVin` and `CompactTx.pqVout` on demand from the node in `GetBlock`,
+    /// `GetBlockRange`, and `GetMempoolTx`, and report `LightdInfo.pqCompactSupport = true`.
+    pub pq_compact_support: bool,
     /// The concurrency limits of the gRPC server.
     pub limits: GrpcLimits,
+    /// In-memory RPC cache sizes, TTLs, and background warming controls.
+    pub caches: CacheConfig,
     /// The rule of the standard gRPC health status.
     pub readiness: ReadinessConfig,
 }
 
 impl ServerConfig {
-    /// The gRPC server, with the TLS identity of [`Self::tls`] if it is set, the stream limit
-    /// of [`GrpcLimits::max_concurrent_streams`], and a `grpc.request` span for each request.
-    /// Reads the TLS files.
+    /// The gRPC server, with `TCP_NODELAY`, the TLS identity of [`Self::tls`] if it is set, the
+    /// stream limit of [`GrpcLimits::max_concurrent_streams`], and a `grpc.request` span for each
+    /// request. Reads the TLS files.
     pub(crate) fn grpc_server(&self) -> Result<GrpcServer> {
         let server = Server::builder()
+            .tcp_nodelay(true)
             .max_concurrent_streams(self.limits.max_concurrent_streams.map(NonZeroU32::get));
         let server = match &self.tls {
             None => server,
@@ -151,8 +157,9 @@ pub struct GrpcLimits {
     /// `None` sets no limit.
     pub max_concurrent_streams: Option<NonZeroU32>,
     /// The server-wide concurrency limits of the wallet service, over all connections. Currently
-    /// only [`WorkLimits::ranges`] is enforced by the RPC handlers; the remaining classes take
-    /// effect as follow-up changes wire them in.
+    /// [`WorkLimits::ranges`], [`WorkLimits::mempool`], and [`WorkLimits::unary_block`] are
+    /// enforced by the RPC handlers; the remaining classes take effect as follow-up changes wire
+    /// them in.
     pub work: WorkLimits,
 }
 

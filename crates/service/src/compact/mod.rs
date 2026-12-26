@@ -8,23 +8,24 @@ use tracing::Span;
 use zakura_chain::{
     block,
     parameters::{ConsensusBranchId, NetworkUpgrade},
-    serialization::ZcashSerialize,
     transaction,
 };
 
 use ztreamer_backend::StateBackend;
 
-use ztreamer_chain::codec::StoredBlock;
+use ztreamer_chain::codec::{RecordHeader, StoredBlock};
 use ztreamer_index::index::Index;
 use ztreamer_protocol::{RpcStream, proto};
 use ztreamer_sync::head::ServingSnapshot;
 
 mod address;
 mod blocks;
+mod cache;
 mod mempool;
 mod tree;
 pub(crate) mod work_limit;
 
+pub use cache::{CacheConfig, DEFAULT_TREE_STATE_CACHE_ENTRIES, DEFAULT_TX_CACHE_BYTES};
 pub use work_limit::{
     DEFAULT_MAX_CONCURRENT_ADDRESS, DEFAULT_MAX_CONCURRENT_MEMPOOL,
     DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS, DEFAULT_MAX_CONCURRENT_RANGES,
@@ -34,9 +35,10 @@ pub use work_limit::{
 };
 
 use self::{
+    cache::{BlockCheck, TransactionCache, TreeStateCache},
     mempool::MempoolCache,
     tree::SubtreeRootCache,
-    work_limit::{WorkClass, WorkLimit, WorkLimiters},
+    work_limit::{WorkClass, WorkLimit, WorkLimiters, WorkPermit},
 };
 
 /// The node version that `GetLightdInfo` reports.
@@ -54,14 +56,17 @@ pub struct NodeVersion {
 #[derive(Clone)]
 pub struct CompactService {
     index: Arc<Index>,
-    snapshots: watch::Receiver<ServingSnapshot>,
+    snapshots: Arc<watch::Receiver<ServingSnapshot>>,
     chain_name: Arc<str>,
     backend: Arc<dyn StateBackend>,
     node_version: Arc<NodeVersion>,
     work_limits: WorkLimiters,
+    tx_cache: Arc<TransactionCache>,
+    tree_state_cache: Arc<TreeStateCache>,
     subtree_roots: Arc<SubtreeRootCache>,
     mempool: Arc<MempoolCache>,
     ping_enabled: bool,
+    pq_compact_support: bool,
 }
 
 impl std::fmt::Debug for CompactService {
@@ -69,6 +74,7 @@ impl std::fmt::Debug for CompactService {
         f.debug_struct("CompactService")
             .field("chain_name", &self.chain_name)
             .field("ping_enabled", &self.ping_enabled)
+            .field("pq_compact_support", &self.pq_compact_support)
             .finish_non_exhaustive()
     }
 }
@@ -84,7 +90,9 @@ impl CompactService {
     ) -> Self {
         let chain_name = chain_name.into();
         let backend: Arc<dyn StateBackend> = Arc::new(backend);
-        let mempool = Arc::new(MempoolCache::new(Arc::clone(&backend)));
+        let snapshots = Arc::new(snapshots);
+        let mempool = Arc::new(MempoolCache::new(Arc::clone(&backend), Arc::clone(&snapshots)));
+        let caches = CacheConfig::default();
         Self {
             index,
             snapshots,
@@ -92,15 +100,34 @@ impl CompactService {
             backend,
             node_version: Arc::default(),
             work_limits: WorkLimiters::default(),
+            tx_cache: Arc::new(TransactionCache::new(caches.tx_cache_bytes)),
+            tree_state_cache: Arc::new(TreeStateCache::new(caches.tree_state_entries)),
             subtree_roots: Arc::default(),
             mempool,
             ping_enabled: false,
+            pq_compact_support: false,
         }
+    }
+
+    /// Configures the sizes of the in-memory RPC caches across all clones made after this call.
+    /// The default is [`CacheConfig::default`].
+    pub fn with_cache_config(mut self, config: CacheConfig) -> Self {
+        self.tx_cache = Arc::new(TransactionCache::new(config.tx_cache_bytes));
+        self.tree_state_cache = Arc::new(TreeStateCache::new(config.tree_state_entries));
+        self
     }
 
     /// Answers `Ping` when `enabled` is set. Testing only.
     pub const fn with_ping_enabled(mut self, enabled: bool) -> Self {
         self.ping_enabled = enabled;
+        self
+    }
+
+    /// Serves `CompactTx.pqVin` and `CompactTx.pqVout` on demand from the node in `GetBlock`,
+    /// `GetBlockRange`, and `GetMempoolTx`, and sets `LightdInfo.pqCompactSupport` when `enabled`
+    /// is set. Off by default.
+    pub const fn with_pq_compact_support(mut self, enabled: bool) -> Self {
+        self.pq_compact_support = enabled;
         self
     }
 
@@ -139,7 +166,7 @@ impl CompactService {
 
     /// A receiver for each serving snapshot that the head follower publishes after this call.
     pub(crate) fn subscribe(&self) -> watch::Receiver<ServingSnapshot> {
-        let mut snapshots = self.snapshots.clone();
+        let mut snapshots = self.snapshots.as_ref().clone();
         snapshots.mark_unchanged();
         snapshots
     }
@@ -148,22 +175,13 @@ impl CompactService {
         self.snapshots.borrow().clone()
     }
 
-    async fn record_as<T: StoredBlock + Send + 'static>(
-        &self,
-        request: proto::BlockId,
-    ) -> Result<T, Status> {
-        let snapshot = self.snapshot();
-        ensure_ready(&snapshot)?;
-        let key = BlockKey::try_from(request)?;
-        self.indexed_record_as(&snapshot, key).await
-    }
-
     /// The block that `key` names, from the volatile head or the index at the generation of
     /// `snapshot`. Fails with `NOT_FOUND` if neither has it.
     async fn indexed_record_as<T: StoredBlock + Send + 'static>(
         &self,
         snapshot: &ServingSnapshot,
         key: BlockKey,
+        permit: &WorkPermit,
     ) -> Result<T, Status> {
         let volatile = match key {
             BlockKey::Height(height) => snapshot.volatile(height),
@@ -177,20 +195,18 @@ impl CompactService {
         }
         let index = Arc::clone(&self.index);
         let generation = snapshot.generation;
-        let span = Span::current();
-        tokio::task::spawn_blocking(move || {
-            span.in_scope(|| {
+        permit
+            .spawn_blocking(move || {
                 let index = index.snapshot(generation)?;
                 match key {
                     BlockKey::Height(height) => index.block(height).map(Some),
                     BlockKey::Hash(hash) => index.block_by_hash(hash),
                 }
             })
-        })
-        .await
-        .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))?
-        .map_err(Status::from)?
-        .ok_or_else(|| Status::not_found("block is not in the indexed canonical chain"))
+            .await
+            .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))?
+            .map_err(Status::from)?
+            .ok_or_else(|| Status::not_found("block is not in the indexed canonical chain"))
     }
 
     /// Answers `GetLatestBlock`.
@@ -228,9 +244,21 @@ impl CompactService {
             upgrade_height: next_upgrade.map_or(0, |(height, _)| u64::from(height.0)),
             lightwallet_protocol_version: "v0.7.0-pq.1".to_owned(),
             pq_transparent_support: self.backend.supports_pq_transparent(),
-            pq_compact_support: false,
+            pq_compact_support: self.pq_compact_support,
             ..Default::default()
         }
+    }
+
+    /// The first height on this network that can carry Ironwood actions, or `None` when NU6.3 is
+    /// not scheduled.
+    pub(crate) fn ironwood_activation_height(&self) -> Option<u32> {
+        NetworkUpgrade::Nu6_3.activation_height(&self.backend.network()).map(|height| height.0)
+    }
+
+    /// The first height on this network that can carry v7 post-quantum transparent inputs and
+    /// outputs, or `None` when NU8 is not scheduled.
+    pub(crate) fn nu8_activation_height(&self) -> Option<u32> {
+        NetworkUpgrade::Nu8.activation_height(&self.backend.network()).map(|height| height.0)
     }
 
     /// Answers `Ping`. Fails with `UNIMPLEMENTED` unless ping is enabled.
@@ -267,8 +295,7 @@ impl CompactService {
             return Ok(transaction);
         }
 
-        let tip = self.snapshots.borrow().visible_tip;
-        let mempool = self.mempool.snapshot(tip).await?;
+        let mempool = self.mempool.snapshot().await?;
         mempool
             .get(&hash)
             .map(|data| proto::RawTransaction { data: data.to_vec(), height: 0 })
@@ -279,19 +306,30 @@ impl CompactService {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<proto::RawTransaction>, Status> {
-        self.backend
-            .transaction(hash)
-            .await?
-            .map(|mined| {
-                Ok(proto::RawTransaction {
-                    data: mined
-                        .transaction
-                        .zcash_serialize_to_vec()
-                        .map_err(|error| Status::internal(error.to_string()))?,
-                    height: u64::from(mined.height.0),
-                })
+        self.tx_cache
+            .get_or_fetch(
+                hash,
+                || self.snapshot(),
+                || async { self.backend.raw_transaction(hash).await.map_err(Status::from) },
+                |height, block_hash| self.check_canonical_block(height, block_hash),
+            )
+            .await
+    }
+
+    async fn check_canonical_block(&self, height: u32, block_hash: block::Hash) -> BlockCheck {
+        let index = Arc::clone(&self.index);
+        let span = Span::current();
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| {
+                match index.latest().and_then(|reader| reader.block::<RecordHeader>(height)) {
+                    Ok(header) if header.hash == block_hash => BlockCheck::Canonical,
+                    Ok(_) => BlockCheck::Mismatch,
+                    Err(_) => BlockCheck::Unknown,
+                }
             })
-            .transpose()
+        })
+        .await
+        .unwrap_or(BlockCheck::Unknown)
     }
 }
 

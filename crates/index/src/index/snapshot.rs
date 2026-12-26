@@ -3,18 +3,18 @@
 use std::fmt;
 
 use heed::{RoTxn, WithTls};
-use incrementalmerkletree::frontier::Frontier;
 use sapling_crypto::Node as SaplingNode;
-use zakura_chain::{block, orchard};
+use zakura_chain::block;
 
 use super::{
     IndexError, IndexState, RANGE_SIZE, TreeError,
     range_meta::RangeMeta,
-    tables::{Tables, range_start},
+    tables::{SealedRange, Tables, range_start},
+    tree_run::OrchardNode,
     tree_tables::pool_size,
 };
-use crate::trees::{LowFrontier, TreeNode};
-use ztreamer_chain::codec::{CompactBlockRecord, StoredBlock, TreeSizes, decode_range_record};
+use crate::trees::{EMPTY_TREE_RPC_BYTES, LowFrontier, RawLowFrontier, TreeNode};
+use ztreamer_chain::codec::{CompactBlockRecord, EncodedBlockRef, StoredBlock, TreeSizes};
 use ztreamer_snapshot::{manifest_entry::Frontiers, pool::Pool};
 
 /// The reads of an [`Index`](super::Index) in one LMDB read transaction. All reads of one
@@ -92,6 +92,42 @@ impl<'index> IndexSnapshot<'index> {
         end: u32,
         mut emit: impl FnMut(T) -> bool,
     ) -> Result<(), IndexError> {
+        self.walk_blocks(start, end, |sealed, height| {
+            let block = match sealed {
+                Some(range) => range.read(height)?,
+                None => self.tables.read(&self.txn, self.state, height)?,
+            };
+            Ok(emit(block))
+        })
+    }
+
+    /// Reads the encoded blocks from `start` to `end`, both included, passing each borrowed record
+    /// into `visit` without copying its protobuf payload. `end` below `start` reads in descending
+    /// order.
+    ///
+    /// Returning `Ok(false)` stops cleanly after the current block. Returning `Err(error)` stops
+    /// immediately and propagates `error`.
+    pub fn read_encoded_blocks(
+        &self,
+        start: u32,
+        end: u32,
+        mut visit: impl FnMut(EncodedBlockRef<'_>) -> Result<bool, IndexError>,
+    ) -> Result<(), IndexError> {
+        self.walk_blocks(start, end, |sealed, height| {
+            let block = match sealed {
+                Some(range) => range.read_ref(height)?,
+                None => self.tables.read_ref(&self.txn, self.state, height)?,
+            };
+            visit(block)
+        })
+    }
+
+    fn walk_blocks(
+        &self,
+        start: u32,
+        end: u32,
+        mut on_block: impl FnMut(Option<&SealedRange<'_>>, u32) -> Result<bool, IndexError>,
+    ) -> Result<(), IndexError> {
         let state = self.state;
         let tip = state.durable_tip.ok_or(IndexError::Coverage { height: start })?;
         if start > tip.height {
@@ -113,7 +149,7 @@ impl<'index> IndexSnapshot<'index> {
                 let chunk_end =
                     if ascending { end.min(range.end()) } else { end.max(range.start()) };
                 loop {
-                    if !emit(range.read(height)?) {
+                    if !on_block(Some(&range), height)? {
                         return Ok(());
                     }
                     if height == chunk_end {
@@ -121,7 +157,7 @@ impl<'index> IndexSnapshot<'index> {
                     }
                     height = if ascending { height + 1 } else { height - 1 };
                 }
-            } else if !emit(self.tables.read(&self.txn, state, height)?) {
+            } else if !on_block(None, height)? {
                 return Ok(());
             }
 
@@ -135,10 +171,20 @@ impl<'index> IndexSnapshot<'index> {
     /// Reads the packed blob of the sealed range that starts at `start`. The bytes are the same
     /// as in `sealed_ranges`. Returns `None` if no sealed range starts at `start`.
     pub fn sealed_range(&self, start: u32) -> Result<Option<Vec<u8>>, IndexError> {
+        Ok(self.sealed_range_bytes(start)?.map(<[u8]>::to_vec))
+    }
+
+    /// Borrows a sealed range for the lifetime of the read transaction.
+    pub(crate) fn sealed_range_bytes(&self, start: u32) -> Result<Option<&[u8]>, IndexError> {
         if start != range_start(start) {
             return Err(IndexError::RangeStart { height: start });
         }
-        Ok(self.tables.sealed_ranges.get(&self.txn, start)?.map(<[u8]>::to_vec))
+        self.tables.sealed_ranges.get(&self.txn, start)
+    }
+
+    /// Borrows the encoded mutable record for the lifetime of the read transaction.
+    pub(crate) fn mutable_bytes(&self, height: u32) -> Result<&[u8], IndexError> {
+        self.tables.mutable_blocks.get(&self.txn, height)?.ok_or(IndexError::Coverage { height })
     }
 
     /// Reads the metadata of the sealed range that starts at `start`, if any was written.
@@ -189,8 +235,8 @@ impl<'index> IndexSnapshot<'index> {
         }
         Ok(Some(Frontiers {
             sapling: self.tree_rpc_bytes::<SaplingNode>(Pool::Sapling, height, sizes)?,
-            orchard: self.tree_rpc_bytes::<orchard::tree::Node>(Pool::Orchard, height, sizes)?,
-            ironwood: self.tree_rpc_bytes::<orchard::tree::Node>(Pool::Ironwood, height, sizes)?,
+            orchard: self.tree_rpc_bytes::<OrchardNode>(Pool::Orchard, height, sizes)?,
+            ironwood: self.tree_rpc_bytes::<OrchardNode>(Pool::Ironwood, height, sizes)?,
         }))
     }
 
@@ -219,7 +265,9 @@ impl<'index> IndexSnapshot<'index> {
         Ok(self.tables.tree_lows.at_or_below(&self.txn, pool, height)?.map(|(_, low)| low))
     }
 
-    /// The RPC encoding of the tree of `pool` at the end of `height`.
+    /// The RPC encoding of the tree of `pool` at the end of `height`, framed directly from the
+    /// 32-byte LMDB slices after validating every emitted node as a canonical `H` field element,
+    /// without rebuilding `Frontier` or `NoteCommitmentTree`.
     fn tree_rpc_bytes<H: TreeNode>(
         &self,
         pool: Pool,
@@ -228,15 +276,19 @@ impl<'index> IndexSnapshot<'index> {
     ) -> Result<Vec<u8>, IndexError> {
         let damaged = || IndexError::from(TreeError::Row { pool: pool.as_str() });
         let Some(position) = pool_size(sizes, pool).checked_sub(1) else {
-            return Ok(H::rpc_bytes(Frontier::empty()));
+            return Ok(EMPTY_TREE_RPC_BYTES.to_vec());
         };
-        let low = self
-            .tree_low::<H>(pool, height)?
+        let (_, raw_low) =
+            self.tables.tree_lows.raw_at_or_below(&self.txn, pool, height)?.ok_or_else(damaged)?;
+        let low = RawLowFrontier::decode(raw_low)
             .filter(|low| low.position() == position)
             .ok_or_else(damaged)?;
-        let frontier =
-            low.frontier(|level, index| self.tree_node(pool, level, index)?.ok_or_else(damaged))?;
-        Ok(H::rpc_bytes(frontier))
+        low.rpc_bytes::<H, _>(
+            |level, index| {
+                self.tables.tree_nodes.get_bytes(&self.txn, pool, level, index)?.ok_or_else(damaged)
+            },
+            damaged,
+        )
     }
 
     /// Checks sealed-range summaries and every mutable suffix row without rescanning sealed blocks.
@@ -288,8 +340,9 @@ impl<'index> IndexSnapshot<'index> {
             if u64::from(start) != next_height {
                 return Err(IndexError::Continuity { height: next_height as u32 });
             }
-            let first = decode_range_record(bytes, 0)?;
-            let last = decode_range_record(bytes, RANGE_SIZE as usize - 1)?;
+            let range = SealedRange::new(start, bytes)?;
+            let first: CompactBlockRecord = range.read(start)?;
+            let last: CompactBlockRecord = range.read(range.end())?;
             if previous_hash.is_some_and(|hash| first.previous_hash != hash) {
                 return Err(IndexError::Continuity { height: start });
             }

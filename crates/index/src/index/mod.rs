@@ -300,7 +300,8 @@ impl Index {
     }
 
     /// Extends the note commitment trees over the next blocks after them, and writes the new
-    /// tree rows in one commit. Takes about 50 ranges or 2 million commitments, the first limit
+    /// tree rows in one commit. Takes about 50 ranges, 2 million commitments, or 128 MiB of
+    /// encoded input, with at least one range or mutable record. Uses the first limit
     /// that the blocks reach, and hashes them on up to `threads` threads. Returns `None` if the
     /// trees reach the durable tip. [`crate::trees`] gives the rows.
     ///
@@ -406,8 +407,11 @@ impl Index {
         let writer = IndexWriter::start_install(&self.env, self.tables, start)?;
         blob_check.map_err(|mismatch| IndexError::Blob { start, mismatch })?;
         let state = writer.state();
-        let chain = SealedRange::new(start, blob)?
-            .check_chain(state.install_parent_hash(), state.tree_sizes)?;
+        let range = SealedRange::from_envelope(blob)?;
+        if range.start() != start {
+            return Err(IndexError::RangeBlob { height: start });
+        }
+        let chain = range.check_chain(state.install_parent_hash(), state.tree_sizes)?;
         writer.install(start, blob, &chain, meta)
     }
 

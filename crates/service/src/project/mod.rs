@@ -1,80 +1,123 @@
 //! Compact index record projection, shielded-pool filtering, and protobuf response construction.
 
 mod fields;
+mod transparent;
+mod wire;
 
 use std::collections::HashSet;
 
 use tonic::Status;
 use zakura_chain::{
     serialization::{BytesInDisplayOrder as _, ZcashDeserialize as _},
-    transaction, transparent,
+    transaction,
 };
 use ztreamer_chain::{
-    codec::CodecError,
     parser::parse_transaction,
-    types::{CompactShieldedAction, CompactTransaction, v7_compact_fee},
+    types::{CompactShieldedAction, CompactTransaction},
 };
-use ztreamer_index::index::IndexError;
-use ztreamer_protocol::{EncodedCompactBlock, proto};
+use ztreamer_protocol::proto;
 
-use fields::{WireField, WireFields};
-
-// Field numbers in `compact_formats.proto`.
-const BLOCK_VTX: u64 = 7;
-const BLOCK_CHAIN_METADATA: u64 = 8;
-const TX_SPENDS: u64 = 4;
-const TX_OUTPUTS: u64 = 5;
-const TX_ACTIONS: u64 = 6;
-const TX_IRONWOOD_ACTIONS: u64 = 9;
-const ACTION_NULLIFIER: u64 = 1;
+use self::transparent::{legacy_transparent_io, pq_transparent_io};
+pub(crate) use self::{
+    transparent::{TransparentOverlay, add_transparent_txs},
+    wire::WireProjector,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PoolSelection {
     pub(crate) transparent: bool,
-    sapling: bool,
-    orchard: bool,
-    ironwood: bool,
+    pub(crate) pq_transparent: bool,
+    pub(crate) sapling: bool,
+    pub(crate) orchard: bool,
+    pub(crate) ironwood: bool,
 }
 
 impl PoolSelection {
+    /// Every shielded pool, without transparent data.
+    pub(crate) const ALL_SHIELDED: Self = Self {
+        transparent: false,
+        pq_transparent: false,
+        sapling: true,
+        orchard: true,
+        ironwood: true,
+    };
+
+    const NONE: Self = Self {
+        transparent: false,
+        pq_transparent: false,
+        sapling: false,
+        orchard: false,
+        ironwood: false,
+    };
+
     pub(crate) const fn is_all(self) -> bool {
-        !self.transparent && self.sapling && self.orchard && self.ironwood
+        !self.transparent && !self.pq_transparent && self.sapling && self.orchard && self.ironwood
     }
 
-    pub(crate) fn from_range_request(pool_types: &[i32], nullifiers: bool) -> Result<Self, Status> {
+    /// Upgrades a `[Sapling, Orchard]` selection to [`Self::ALL_SHIELDED`] when `ironwood_active`
+    /// is `false`.
+    ///
+    /// Callers must pass `ironwood_active = false` only when the entire requested range is
+    /// strictly below `Nu6_3` (or `Nu6_3` is unscheduled on the network), where a consensus-valid
+    /// index holds no Ironwood actions.
+    pub(crate) const fn upgrade_pre_ironwood(self, ironwood_active: bool) -> Self {
+        if !ironwood_active
+            && !self.transparent
+            && !self.pq_transparent
+            && self.sapling
+            && self.orchard
+        {
+            Self::ALL_SHIELDED
+        } else {
+            self
+        }
+    }
+
+    pub(crate) const fn needs_transparent(self) -> bool {
+        self.transparent || self.pq_transparent
+    }
+
+    /// Which transparent fields need to be overlaid from a full block. `pq_active` is `true` only
+    /// at heights where NU8 (v7 transactions) is active.
+    pub(crate) const fn transparent_overlay(self, pq_active: bool) -> TransparentOverlay {
+        TransparentOverlay { legacy: self.transparent, pq: self.pq_transparent && pq_active }
+    }
+
+    pub(crate) fn from_range_request(
+        pool_types: &[i32],
+        nullifiers: bool,
+        pq_compact_support: bool,
+    ) -> Result<Self, Status> {
         if nullifiers {
             Self::from_nullifiers_request(pool_types)
         } else {
-            Self::from_request(pool_types)
+            Self::from_mempool_request(pool_types, pq_compact_support)
         }
-    }
-
-    pub(crate) fn from_request(pool_types: &[i32]) -> Result<Self, Status> {
-        Self::from_mempool_request(pool_types)
     }
 
     /// Empty means every shielded pool, for compatibility with legacy clients.
-    pub(crate) fn from_mempool_request(pool_types: &[i32]) -> Result<Self, Status> {
+    pub(crate) fn from_mempool_request(
+        pool_types: &[i32],
+        pq_compact_support: bool,
+    ) -> Result<Self, Status> {
         if pool_types.is_empty() {
-            return Ok(Self { transparent: false, sapling: true, orchard: true, ironwood: true });
+            return Ok(Self::ALL_SHIELDED);
         }
 
-        let mut selection =
-            Self { transparent: false, sapling: false, orchard: false, ironwood: false };
-        let mut pq_transparent = false;
+        let mut selection = Self::NONE;
         for &pool_type in pool_types {
             match proto::PoolType::try_from(pool_type) {
                 Ok(proto::PoolType::Sapling) => selection.sapling = true,
                 Ok(proto::PoolType::Orchard) => selection.orchard = true,
                 Ok(proto::PoolType::Ironwood) => selection.ironwood = true,
                 Ok(proto::PoolType::Transparent) => selection.transparent = true,
-                Ok(proto::PoolType::PqTransparent) => pq_transparent = true,
+                Ok(proto::PoolType::PqTransparent) => selection.pq_transparent = true,
                 Ok(proto::PoolType::Invalid) | Err(_) => {
                     return Err(Status::invalid_argument(format!("invalid pool type {pool_type}")));
                 }
             }
         }
-        if pq_transparent {
+        if selection.pq_transparent && !pq_compact_support {
             return Err(Status::unimplemented(
                 "PoolType.PQ_TRANSPARENT is not supported by this server (pqCompactSupport is false)",
             ));
@@ -85,8 +128,7 @@ impl PoolSelection {
     /// Strips `TRANSPARENT` and `PQ_TRANSPARENT`, then defaults to every shielded pool if none
     /// remain, per `GetBlockRangeNullifiers` in `lightwallet-protocol` `v0.7.0-pq.1`.
     pub(crate) fn from_nullifiers_request(pool_types: &[i32]) -> Result<Self, Status> {
-        let mut selection =
-            Self { transparent: false, sapling: false, orchard: false, ironwood: false };
+        let mut selection = Self::NONE;
         let mut any_shielded = false;
         for &pool_type in pool_types {
             match proto::PoolType::try_from(pool_type) {
@@ -109,90 +151,9 @@ impl PoolSelection {
             }
         }
         if !any_shielded {
-            return Ok(Self { transparent: false, sapling: true, orchard: true, ironwood: true });
+            return Ok(Self::ALL_SHIELDED);
         }
         Ok(selection)
-    }
-
-    /// Projects an encoded compact block as [`project_block`] does, without a decode. It copies
-    /// each field that it keeps as encoded, and skips each field that it drops. For a block that
-    /// Prost encoded, the result has the same bytes as the encoding of the [`project_block`]
-    /// result. It does not add transparent data.
-    pub(crate) fn project_encoded_block(
-        self,
-        block: &EncodedCompactBlock,
-        nullifiers: bool,
-    ) -> Result<EncodedCompactBlock, Status> {
-        let projected = self
-            .project_block_fields(&block.to_bytes(), nullifiers)
-            .map_err(|error| Status::from(IndexError::from(error)))?;
-        Ok(EncodedCompactBlock::from_encoded(projected.into()))
-    }
-
-    fn project_block_fields(self, block: &[u8], nullifiers: bool) -> Result<Vec<u8>, CodecError> {
-        let mut projected = Vec::new();
-        let mut transaction = Vec::new();
-        for field in WireFields::new(block) {
-            let field = field?;
-            match field.number {
-                BLOCK_VTX => {
-                    transaction.clear();
-                    let shielded =
-                        self.project_transaction_fields(field.value, nullifiers, &mut transaction)?;
-                    // As in `project_block`, a nullifier projection keeps each transaction.
-                    if shielded || nullifiers {
-                        WireField::write_len(BLOCK_VTX, &transaction, &mut projected);
-                    }
-                }
-                BLOCK_CHAIN_METADATA if nullifiers => {
-                    WireField::write_len(BLOCK_CHAIN_METADATA, &[], &mut projected);
-                }
-                _ => projected.extend_from_slice(field.bytes),
-            }
-        }
-        Ok(projected)
-    }
-
-    /// Writes the projection of one encoded compact transaction at the end of `out`. Returns
-    /// `true` if the projection keeps shielded data.
-    fn project_transaction_fields(
-        self,
-        transaction: &[u8],
-        nullifiers: bool,
-        out: &mut Vec<u8>,
-    ) -> Result<bool, CodecError> {
-        let mut shielded = false;
-        let mut action = Vec::new();
-        for field in WireFields::new(transaction) {
-            let field = field?;
-            let keep = match field.number {
-                TX_SPENDS => self.sapling,
-                TX_OUTPUTS => self.sapling && !nullifiers,
-                TX_ACTIONS => self.orchard,
-                TX_IRONWOOD_ACTIONS => self.ironwood,
-                _ => {
-                    out.extend_from_slice(field.bytes);
-                    continue;
-                }
-            };
-            if !keep {
-                continue;
-            }
-            shielded = true;
-            if !nullifiers || field.number == TX_SPENDS {
-                out.extend_from_slice(field.bytes);
-                continue;
-            }
-            action.clear();
-            for action_field in WireFields::new(field.value) {
-                let action_field = action_field?;
-                if action_field.number == ACTION_NULLIFIER {
-                    action.extend_from_slice(action_field.bytes);
-                }
-            }
-            WireField::write_len(field.number, &action, out);
-        }
-        Ok(shielded)
     }
 }
 
@@ -237,45 +198,6 @@ pub(crate) fn project_block(
     block
 }
 
-pub(crate) fn add_transparent_txs<'a>(
-    block: &mut proto::CompactBlock,
-    transactions: impl IntoIterator<Item = &'a transaction::Transaction>,
-) {
-    for (index, tx) in transactions.into_iter().enumerate() {
-        let (vin, vout) = legacy_transparent_io(tx);
-        if vin.is_empty() && vout.is_empty() {
-            continue;
-        }
-        let fee = match tx {
-            transaction::Transaction::V7 { v7_fields, .. } => {
-                v7_compact_fee(i64::from(v7_fields.value_deltas.fee), tx.is_coinbase())
-            }
-            _ => 0,
-        };
-        let index = index as u64;
-        let position = match block.vtx.binary_search_by_key(&index, |tx| tx.index) {
-            Ok(position) => position,
-            Err(position) => {
-                block.vtx.insert(
-                    position,
-                    proto::CompactTx {
-                        index,
-                        txid: tx.hash().0.to_vec(),
-                        fee,
-                        ..Default::default()
-                    },
-                );
-                position
-            }
-        };
-        if block.vtx[position].fee == 0 {
-            block.vtx[position].fee = fee;
-        }
-        block.vtx[position].vin = vin;
-        block.vtx[position].vout = vout;
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn compact_mempool_txs(
     transactions: &[(Vec<u8>, transaction::Hash)],
@@ -310,11 +232,20 @@ fn compact_mempool_tx_bytes<B: AsRef<[u8]>>(
             Status::internal(format!("mempool transaction {txid} is unparsable: {error}"))
         })?;
         let mut compact_tx = convert_transaction(&parsed, pools);
-        if pools.transparent {
+        if pools.needs_transparent() {
             let transaction = transaction::Transaction::zcash_deserialize(bytes)
                 .map_err(|error| Status::internal(error.to_string()))?;
-            let (vin, vout) = legacy_transparent_io(&transaction);
-            if !vin.is_empty() || !vout.is_empty() {
+            let (vin, vout) = if pools.transparent {
+                legacy_transparent_io(&transaction)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let (pq_vin, pq_vout) = if pools.pq_transparent {
+                pq_transparent_io(&transaction)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            if !vin.is_empty() || !vout.is_empty() || !pq_vin.is_empty() || !pq_vout.is_empty() {
                 let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
                     txid: txid.0.to_vec(),
                     fee: parsed.fee,
@@ -322,6 +253,8 @@ fn compact_mempool_tx_bytes<B: AsRef<[u8]>>(
                 });
                 compact_tx.vin = vin;
                 compact_tx.vout = vout;
+                compact_tx.pq_vin = pq_vin;
+                compact_tx.pq_vout = pq_vout;
             }
         }
         if let Some(transaction) = compact_tx {
@@ -353,34 +286,6 @@ pub(crate) fn excluded_txids(
         }
     }
     excluded
-}
-
-/// Extracts legacy transparent inputs and outputs for `CompactTx.{vin, vout}`.
-///
-/// Reads `inputs()` rather than `spent_outpoints()` because `spent_outpoints()` chains v7
-/// post-quantum inputs after legacy inputs, and `CompactTx.vin` carries legacy transparent inputs
-/// only.
-fn legacy_transparent_io(
-    tx: &transaction::Transaction,
-) -> (Vec<proto::CompactTxIn>, Vec<proto::TxOut>) {
-    let vin = tx
-        .inputs()
-        .iter()
-        .filter_map(transparent::Input::outpoint)
-        .map(|outpoint| proto::CompactTxIn {
-            prevout_txid: outpoint.hash.0.to_vec(),
-            prevout_index: outpoint.index,
-        })
-        .collect();
-    let vout = tx
-        .outputs()
-        .iter()
-        .map(|output| proto::TxOut {
-            value: output.value.into(),
-            script_pub_key: output.lock_script.as_raw_bytes().to_vec(),
-        })
-        .collect();
-    (vin, vout)
 }
 
 fn convert_transaction(

@@ -1114,20 +1114,39 @@ fn deep_reorg_rebuilds_the_affected_sealed_range() {
 }
 
 #[test]
+fn shortened_reorg_unseals_only_ranges_above_the_new_seal_height() {
+    for (height, seal, expected) in [(998, 998, None), (999, 999, Some(999)), (1_000, 900, None)] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open_index(dir.path());
+        let state = index.write(batch(&index, 0..=1_100, 1_200)).unwrap();
+        let common = BlockId::new(height, hash(height));
+        let next =
+            index.replace_deep_suffix(state.generation(), common, Vec::new(), Some(seal)).unwrap();
+        assert_eq!(next.durable_tip(), Some(common));
+        assert_eq!(next.sealed_through(), expected);
+        index.latest().unwrap().verify_continuity().unwrap();
+    }
+}
+
+#[test]
 fn deep_reorg_at_a_range_boundary_keeps_the_shared_hashes() {
     let dir = tempfile::tempdir().unwrap();
     let index = open_index(dir.path());
-    let old = index.write(batch(&index, 0..=1_100, 1_200)).unwrap();
+    install(&index, 0, VerifyState::Verified).unwrap();
+    let meta = index.latest().unwrap().range_meta(0).unwrap().unwrap();
+    let old = index.write(batch(&index, 1_000..=1_100, 1_200)).unwrap();
     assert_eq!(old.sealed_through(), Some(999));
 
-    // The affected range is the whole sealed range 0..=999, and every block in it is in both
-    // the old and the new branch. The writer removes its hashes before it writes them again.
     let common = BlockId::new(999, hash(999));
     let replacement = branch(common, 1_000..=1_050);
     let state =
         index.replace_deep_suffix(old.generation(), common, replacement, Some(999)).unwrap();
 
     assert_eq!(state.sealed_through(), Some(999));
+    drop(index);
+    let index = open_index(dir.path());
+    assert_eq!(index.state().unwrap().verified_through(), Some(999));
+    assert_eq!(index.latest().unwrap().range_meta(0).unwrap(), Some(meta));
     for height in [0, 500, 999] {
         let block = index
             .snapshot(state.generation())
@@ -1217,4 +1236,73 @@ fn hundreds_of_threads_read_at_the_same_time() {
         threads.into_iter().map(|thread| thread.join().unwrap()).filter(|&opened| opened).count()
     });
     assert_eq!(opened, 300);
+}
+
+#[test]
+fn read_encoded_blocks_borrows_exact_headers_and_payloads_across_boundaries() {
+    use ztreamer_chain::codec::EncodedBlockRecord;
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = open_index(dir.path());
+    let records = ztreamer_chain::test_utils::mixed_records(1_010);
+    populate(&index, &records, Some(999));
+
+    let snapshot = index.latest().unwrap();
+    for (start, end) in [(995, 1_005), (1_005, 995), (0, 0), (1_009, 1_009)] {
+        let mut owned = Vec::new();
+        snapshot
+            .read_blocks::<EncodedBlockRecord>(start, end, |record| {
+                owned.push((
+                    record.height,
+                    record.hash,
+                    record.previous_hash,
+                    record.block.to_bytes(),
+                ));
+                true
+            })
+            .unwrap();
+        let mut borrowed = Vec::new();
+        snapshot
+            .read_encoded_blocks(start, end, |record| {
+                borrowed.push((
+                    record.header.height,
+                    record.header.hash,
+                    record.header.previous_hash,
+                    record.payload.to_vec(),
+                ));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(borrowed.len(), owned.len());
+        for ((bh, bhash, bprev, bbytes), (oh, ohash, oprev, obytes)) in
+            borrowed.into_iter().zip(owned)
+        {
+            assert_eq!((bh, bhash, bprev), (oh, ohash, oprev));
+            assert_eq!(bbytes.as_slice(), obytes.as_ref());
+        }
+    }
+
+    // Returning `Ok(false)` stops cleanly after the current block.
+    let mut stopped = Vec::new();
+    snapshot
+        .read_encoded_blocks(998, 1_002, |record| {
+            stopped.push(record.header.height);
+            Ok(record.header.height < 1_000)
+        })
+        .unwrap();
+    assert_eq!(stopped, [998, 999, 1_000]);
+
+    // Returning an error from the visitor stops immediately and propagates the error.
+    let mut visited = Vec::new();
+    let error = snapshot
+        .read_encoded_blocks(998, 1_002, |record| {
+            visited.push(record.header.height);
+            if record.header.height == 1_000 {
+                return Err(IndexError::from(CodecError::InvalidRecord));
+            }
+            Ok(true)
+        })
+        .unwrap_err();
+    assert!(matches!(error, IndexError::Codec(CodecError::InvalidRecord)));
+    assert_eq!(visited, [998, 999, 1_000]);
 }

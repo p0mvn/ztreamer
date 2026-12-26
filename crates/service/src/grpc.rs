@@ -5,10 +5,9 @@ use std::collections::HashSet;
 use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status};
 use ztreamer_protocol::{
-    EncodedCompactBlock, proto, wire::compact_tx_streamer_server::CompactTxStreamer,
+    EncodedBlockRangeFrames, EncodedCompactBlock, EncodedRangeFrames, RpcStream, proto,
+    wire::compact_tx_streamer_server::CompactTxStreamer,
 };
-
-use ztreamer_protocol::RpcStream;
 
 use crate::CompactService;
 
@@ -151,9 +150,6 @@ impl CompactTxStreamer for CompactService {
         let mut request = request.into_inner();
         let mut total_messages = 0usize;
         let mut seen = HashSet::new();
-        let mut value_zat = 0i64;
-        let mut deferred_unimplemented: Option<Status> = None;
-        let supports_pq = self.backend().supports_pq_transparent();
         while let Some(address) = request.next().await {
             if total_messages >= MAX_BALANCE_STREAM_ADDRESSES {
                 return Err(Status::resource_exhausted(format!(
@@ -161,38 +157,14 @@ impl CompactTxStreamer for CompactService {
                 )));
             }
             total_messages += 1;
-            let address = address?.address;
-            let parsed = self.parse_address_syntax(&address)?;
-            if deferred_unimplemented.is_some() {
-                continue;
-            }
-            if !seen.insert(parsed) {
-                continue;
-            }
-            if parsed.is_pq() && !supports_pq {
-                deferred_unimplemented.get_or_insert_with(|| {
-                    Status::unimplemented(
-                        "post-quantum transparent addresses are not supported by this backend",
-                    )
-                });
-                continue;
-            }
-            match self.taddress_balance_parsed(HashSet::from([parsed])).await {
-                Ok(balance) => {
-                    value_zat = value_zat
-                        .checked_add(balance.value_zat)
-                        .ok_or_else(|| Status::out_of_range("transparent balance exceeds i64"))?;
-                }
-                Err(status) if status.code() == tonic::Code::Unimplemented => {
-                    deferred_unimplemented.get_or_insert(status);
-                }
-                Err(status) => return Err(status),
-            }
+            seen.insert(self.parse_address_syntax(&address?.address)?);
         }
-        if let Some(status) = deferred_unimplemented {
-            return Err(status);
+        // One backend read keeps all addresses at the same tip. Syntax errors above
+        // still take precedence over unsupported address types.
+        if seen.is_empty() {
+            return Ok(Response::new(proto::Balance::default()));
         }
-        Ok(Response::new(proto::Balance { value_zat }))
+        Ok(Response::new(self.taddress_balance_parsed(seen).await?))
     }
 
     async fn get_mempool_tx(
@@ -224,5 +196,22 @@ impl CompactTxStreamer for CompactService {
     ) -> Result<Response<Self::GetAddressUtxosStreamStream>, Status> {
         let utxos = self.address_utxos(request.into_inner()).await?;
         Ok(Response::new(Box::pin(tokio_stream::iter(utxos.into_iter().map(Ok)))))
+    }
+}
+
+#[tonic::async_trait]
+impl EncodedBlockRangeFrames for CompactService {
+    async fn get_block_range_frames(
+        &self,
+        request: Request<proto::BlockRange>,
+    ) -> Result<EncodedRangeFrames, Status> {
+        self.encoded_range_frames(request, false).await
+    }
+
+    async fn get_block_range_nullifiers_frames(
+        &self,
+        request: Request<proto::BlockRange>,
+    ) -> Result<EncodedRangeFrames, Status> {
+        self.encoded_range_frames(request, true).await
     }
 }

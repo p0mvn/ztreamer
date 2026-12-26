@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use futures_util::StreamExt as _;
 use serde_json::json;
@@ -25,7 +25,9 @@ use super::{
     MAX_RAW_TRANSACTION_BYTES,
     cache::{MEMPOOL_REFRESH_INTERVAL, MEMPOOL_SNAPSHOT_TTL},
 };
-use crate::{CompactService, test_utils::CountingMempool};
+use crate::{
+    CompactService, WorkLimits, compact::work_limit::WorkClass, test_utils::CountingMempool,
+};
 
 /// A service over an empty index and a remote node with an empty mempool, and the sender of
 /// its snapshots. Its head is fresh.
@@ -382,6 +384,64 @@ async fn tx_miss_checks_shared_snapshot_without_triggering_backend_poll() {
     assert_eq!(backend.calls(), 2);
 }
 
+// A delayed caller must not change the target after a same-height reorg.
+#[tokio::test(start_paused = true)]
+async fn stale_openers_cannot_redirect_a_live_subscription() {
+    let backend = CountingMempool::new(Vec::new());
+    let (service, heads, _dir) = counting_service(backend.clone());
+    let old = Some(BlockId::new(1, block::Hash([1; 32])));
+    let current = Some(BlockId::new(1, block::Hash([2; 32])));
+    heads.send_modify(|head| head.visible_tip = old);
+    service.mempool.snapshot().await.unwrap();
+    let delayed = service.mempool.snapshot();
+
+    heads.send_modify(|head| head.visible_tip = current);
+    let stalled = backend.stall_next();
+    let opening = service.mempool.subscribe(current);
+    tokio::pin!(opening);
+    assert!(tokio::time::timeout(WAIT, &mut opening).await.is_err());
+    stalled.wait_entered().await;
+    // The old entry is still fresh while the new refresh is in flight.
+    assert_eq!(service.mempool.subscribe(old).await.unwrap_err().code(), tonic::Code::Unavailable);
+    stalled.release();
+    let (initial, mut live) = opening.await.unwrap();
+    assert_eq!(initial.visible_tip, current);
+    assert_eq!(delayed.await.unwrap().visible_tip, current);
+    let next = live.next_snapshot(initial.generation).await.unwrap();
+    assert_eq!(next.visible_tip, current);
+    assert_eq!(backend.calls(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_waits_for_its_own_tip_after_an_earlier_success_or_error() {
+    for fail_first in [false, true] {
+        let backend = CountingMempool::new(Vec::new());
+        let (service, snapshots, _dir) = counting_service(backend.clone());
+        let first = backend.stall_next();
+        let other = service.clone();
+        let old = tokio::spawn(
+            async move { other.mempool_tx(Default::default()).await }.in_current_span(),
+        );
+        first.wait_entered().await;
+        snapshots
+            .send_modify(|view| view.visible_tip = Some(BlockId::new(1, block::Hash([1; 32]))));
+        let second = backend.stall_next();
+        let new = service.mempool_tx(Default::default());
+        tokio::pin!(new);
+        assert!(tokio::time::timeout(WAIT, &mut new).await.is_err());
+        if fail_first {
+            backend.fail("old tip");
+        }
+        first.release();
+        second.wait_entered().await;
+        assert_eq!(old.await.unwrap().is_err(), fail_first);
+        assert!(tokio::time::timeout(WAIT, &mut new).await.is_err());
+        backend.set(Vec::new());
+        second.release();
+        assert!(new.await.is_ok());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn visible_tip_change_invalidates_cached_mempool_snapshot() {
     let tx1 = sapling_tx();
@@ -544,4 +604,66 @@ fn refresh_emits_mempool_refresh_root_spans() {
         closed_spans_under(&lines, "test.caller", "mempool.refresh").next().is_none(),
         "mempool.refresh must be a root span, not a child of the caller request span"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_tx_enforces_shared_work_admission() {
+    let backend = CountingMempool::new(vec![sapling_tx()]);
+    let (base, _snapshots, _dir) = counting_service(backend.clone());
+    let disabled = base.with_work_limits(WorkLimits::default().with_mempool(NonZeroUsize::new(1)));
+    let enabled = disabled.clone().with_pq_compact_support(true);
+
+    let held = enabled.work_limit(WorkClass::Mempool).admit().await.unwrap();
+
+    // Validation errors still fail immediately without waiting on admission.
+    let started = tokio::time::Instant::now();
+    let invalid = enabled
+        .mempool_tx(proto::GetMempoolTxRequest {
+            pool_types: vec![proto::PoolType::Invalid as i32],
+            ..Default::default()
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+    let unimpl = disabled
+        .mempool_tx(proto::GetMempoolTxRequest {
+            pool_types: vec![proto::PoolType::PqTransparent as i32],
+            ..Default::default()
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(unimpl.code(), tonic::Code::Unimplemented);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    // Valid requests wait for admission and fail with UNAVAILABLE before touching the backend.
+    for pool_types in [vec![], vec![proto::PoolType::PqTransparent as i32]] {
+        let error = enabled
+            .mempool_tx(proto::GetMempoolTxRequest { pool_types, ..Default::default() })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(error.message().contains("mempool"), "{}", error.message());
+    }
+    assert_eq!(backend.calls(), 0);
+
+    // Once free, the permit is released after blocking conversion finishes, so an unconsumed
+    // response stream cannot pin mempool admission slots under slow-reader backpressure.
+    drop(held);
+    let unconsumed = enabled.mempool_tx(proto::GetMempoolTxRequest::default()).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let items: Vec<_> = enabled
+        .mempool_tx(proto::GetMempoolTxRequest::default())
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(items.len(), 1);
+
+    let first_items: Vec<_> = unconsumed.map(Result::unwrap).collect().await;
+    assert_eq!(first_items.len(), 1);
 }
