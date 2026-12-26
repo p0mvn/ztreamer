@@ -633,3 +633,28 @@ fn reference(transaction: &Transaction, index: u64) -> CompactTransaction {
         ironwood_actions: transaction.ironwood_actions().map(action).collect(),
     }
 }
+
+#[test]
+fn compact_recovery_preserves_pair_order() {
+    let hash = zakura_chain::transaction::Hash([0; 32]);
+    for (count, wire) in
+        [(2, &include_bytes!("recovery-2.bin")[..]), (5, &include_bytes!("recovery-5.bin")[..])]
+    {
+        let tx = parse_transaction(wire, hash, 1).unwrap();
+        assert_eq!(tx.ironwood_actions.len(), count);
+        assert_eq!(tx.fee, 800);
+        for (i, action) in tx.ironwood_actions.iter().enumerate() {
+            let base = u8::try_from(i * 10).unwrap();
+            assert_eq!(action.nullifier, [base + 1; 32]);
+            assert_eq!(action.commitment, [base + 2; 32]);
+            assert_eq!(action.ephemeral_key, [base + 3; 32]);
+            assert_eq!(action.ephemeral_key_shifted, shifted_ephemeral_key(&[base + 3; 32]));
+            assert_eq!(action.ciphertext, [base + 4; COMPACT_CIPHERTEXT_BYTES]);
+        }
+        for index in [18, 39, 43, wire.len() - 5] {
+            let mut changed = wire.to_vec();
+            changed[index] ^= 3;
+            assert!(parse_transaction(&changed, hash, 1).is_err());
+        }
+    }
+}
