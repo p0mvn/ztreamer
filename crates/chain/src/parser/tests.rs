@@ -1319,3 +1319,22 @@ fn non_canonical_shielded_commitments_are_rejected_at_ingest() {
         }))
     ));
 }
+
+#[test]
+fn recovery_adds_only_ironwood_outputs() {
+    let hash = zakura_chain::transaction::Hash([1; 32]);
+    let mut output = vec![0; 33 + 2 * (96 + 580 + 80 + 1600)];
+    output[0] = 2;
+    let mut input = [1; 96];
+    input[64..].fill(2);
+    for source in [(2, 3), (3, 3)] {
+        let effects = [(source, input.as_slice()), ((4, 3), output.as_slice())];
+        let auth = [(source, &[1][..]), ((4, 3), &[2][..])];
+        let bytes = encode_v7_tx(&[], &effects, &auth);
+        let tx = parse_transaction(&bytes, hash, 0).unwrap();
+        assert_eq!(tx.ironwood_actions.len(), 2);
+        assert!(tx.sapling_outputs.is_empty() && tx.orchard_actions.is_empty());
+        assert_eq!(tx.sapling_spends.len(), if source.0 == 2 { 2 } else { 0 });
+        assert!(parse_transaction(&encode_v7_tx(&[], &effects, &auth[1..]), hash, 0).is_err());
+    }
+}

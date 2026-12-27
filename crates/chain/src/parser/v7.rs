@@ -65,6 +65,37 @@ pub(crate) fn parse_v7_bundles(
     let is_coinbase = effects.binary_search_by_key(&BUNDLE_TYPE_COINBASE, |e| e.bundle.0).is_ok();
     compact.fee = fee_delta.map_or(0, |delta| v7_compact_fee(delta, is_coinbase));
 
+    if let Some(output) = effects.iter().find(|e| e.bundle == (BUNDLE_TYPE_IRONWOOD, 3)) {
+        let invalid = || TransactionParseError::InvalidV7Bundle {
+            offset: output.offset,
+            reason: "expected one Ironwood payment or a transfer from one closed pool",
+        };
+        if effects.len() != auths.len() || auths.iter().any(|a| a.payload.is_empty()) {
+            return Err(invalid());
+        }
+        match effects.as_slice() {
+            [_] => {}
+            [source, _]
+                if matches!(source.bundle, (BUNDLE_TYPE_SAPLING | BUNDLE_TYPE_ORCHARD, 3))
+                    && source.payload.len() == 96
+                    && output.payload.first() == Some(&2) =>
+            {
+                let [_, a, b] = source.payload.as_chunks::<32>().0 else { return Err(invalid()) };
+                if a == b {
+                    return Err(invalid());
+                }
+                // A withdrawal has no source outputs. Encoding Orchard nullifiers as
+                // Actions would append two nonexistent commitments to the frozen tree.
+                if source.bundle.0 == BUNDLE_TYPE_SAPLING {
+                    compact.sapling_spends.extend([*a, *b]);
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        compact.ironwood_actions = parse_recovery(output)?;
+        return Ok(());
+    }
+
     for entry in &effects {
         match entry.bundle {
             (BUNDLE_TYPE_SAPLING, BUNDLE_VARIANT_0) => {
@@ -81,15 +112,6 @@ pub(crate) fn parse_v7_bundles(
                 require_auth(&auths, entry.bundle, entry.offset)?;
                 compact.ironwood_actions =
                     parse_v7_orchard_effects(entry.payload, entry.offset, entry.payload_offset)?;
-            }
-            (BUNDLE_TYPE_IRONWOOD, 3) => {
-                if effects.len() != 1 || auths.len() != 1 || auths[0].payload.is_empty() {
-                    return Err(TransactionParseError::InvalidV7Bundle {
-                        offset: entry.offset,
-                        reason: "expected standalone recovery with a proof",
-                    });
-                }
-                compact.ironwood_actions = parse_recovery(entry)?;
             }
             (BUNDLE_TYPE_SAPLING | BUNDLE_TYPE_ORCHARD | BUNDLE_TYPE_IRONWOOD, _) => {
                 return Err(TransactionParseError::InvalidV7Bundle {

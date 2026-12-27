@@ -306,6 +306,7 @@ impl<'env> IndexWriter<'env> {
         ancestor: u32,
         sizes: TreeSizes,
     ) -> Result<(), IndexError> {
+        self.tables.recovery.rewind(&mut self.txn, ancestor)?;
         let metadata = self.tables.metadata;
         if metadata.get_trees_through(&self.txn)?.is_none_or(|through| through <= ancestor) {
             return Ok(());

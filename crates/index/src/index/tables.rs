@@ -1,4 +1,4 @@
-//! The index's seven LMDB tables, and the block lookup that spans them.
+//! The index's nine LMDB tables, and the block lookup that spans them.
 //!
 //! Each table has a newtype that knows its key and value types. The newtypes do not enforce the
 //! rules between the tables. [`IndexWriter`](super::writer::IndexWriter) does that. The docs of
@@ -23,7 +23,7 @@ use ztreamer_chain::codec::{
     CodecError, CompactBlockRecord, EncodedBlockRef, RangeDecoder, StoredBlock, TreeSizes,
 };
 
-type HeightDb = Database<U32<BigEndian>, Bytes>;
+pub(super) type HeightDb = Database<U32<BigEndian>, Bytes>;
 type HeightIter<'txn> = RoIter<'txn, U32<BigEndian>, Bytes>;
 
 /// Returns the first height of the range that holds `height`.
@@ -31,7 +31,7 @@ pub(crate) const fn range_start(height: u32) -> u32 {
     height - height % RANGE_SIZE
 }
 
-/// Handles to the seven databases of one LMDB environment.
+/// Handles to the nine databases of one LMDB environment.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tables {
     pub(crate) metadata: Metadata,
@@ -40,14 +40,15 @@ pub(crate) struct Tables {
     pub(crate) hash_to_height: HashIndex,
     pub(crate) range_meta: RangeMetaTable,
     pub(crate) tree_nodes: TreeNodes,
+    pub(super) recovery: super::recovery::RecoveryTables,
     pub(crate) tree_lows: TreeLows,
 }
 
 impl Tables {
     /// The number of named databases.
-    pub(crate) const COUNT: u32 = 7;
+    pub(crate) const COUNT: u32 = 9;
 
-    /// Opens the seven named databases, and creates the ones that do not exist. An index from
+    /// Opens the nine named databases, and creates the ones that do not exist. An index from
     /// before the tree tables gets them empty.
     pub(crate) fn open(env: &Env, txn: &mut RwTxn<'_>) -> Result<Self, IndexError> {
         Ok(Self {
@@ -57,6 +58,10 @@ impl Tables {
             hash_to_height: HashIndex(env.create_database(txn, Some("hash_to_height"))?),
             range_meta: RangeMetaTable::new(env.create_database(txn, Some("range_meta"))?),
             tree_nodes: TreeNodes::new(env.create_database(txn, Some("tree_nodes"))?),
+            recovery: super::recovery::RecoveryTables {
+                checkpoints: env.create_database(txn, Some("recovery_salt_f57767e1"))?,
+                sections: env.create_database(txn, Some("recovery_sections_salt_f57767e1"))?,
+            },
             tree_lows: TreeLows::new(env.create_database(txn, Some("tree_lows"))?),
         })
     }

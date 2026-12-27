@@ -87,6 +87,12 @@ impl Launcher {
         // The trees follow the blocks from now on: the historical pass, the catch-up and the
         // head.
         if self.config.sync.trees {
+            let recovery = TreeTask { index: Arc::clone(&index) };
+            tasks.spawn(
+                "recovery tree builder",
+                TASK_STOPPED,
+                recovery.run_recovery(shutdown.clone()),
+            );
             let trees = TreeTask { index: Arc::clone(&index) };
             tasks.spawn("tree builder", TASK_STOPPED, trees.run(shutdown.clone()));
         }

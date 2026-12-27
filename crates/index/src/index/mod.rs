@@ -2,7 +2,7 @@
 //!
 //! # Tables
 //!
-//! The [`Index`] keeps the chain in seven LMDB databases in one environment. All integers are
+//! The [`Index`] keeps the chain in nine LMDB databases in one environment. All integers are
 //! big-endian, so LMDB keeps the height keys in height order.
 //!
 //! ```text
@@ -16,6 +16,7 @@
 //! range_meta      first height, u32         one RangeMeta record for a sealed range
 //! tree_nodes      pool, level, index        one stored node of a note commitment tree
 //! tree_lows       pool, height, u32         the low frontier of a pool at the end of a block
+//! recovery_*      height, u32               recovery checkpoints and completed sections
 //! ```
 //!
 //! `index/tree_tables.rs` gives the keys of the two tree tables, and the
@@ -142,6 +143,8 @@ mod checked_range;
 mod error;
 mod metadata;
 pub mod range_meta;
+mod recovery;
+pub use recovery::RecoveryState;
 mod snapshot;
 mod state;
 mod tables;
@@ -190,6 +193,18 @@ impl std::fmt::Debug for Index {
 }
 
 impl Index {
+    /// Extend the recovery index by one batch. Returns false when caught up.
+    pub fn extend_recovery(&self) -> Result<bool, IndexError> {
+        recovery::extend(self)
+    }
+
+    /// Discard only derived recovery data. The next extension starts at genesis.
+    pub fn clear_recovery(&self) -> Result<(), IndexError> {
+        let mut txn = self.env.write_txn()?;
+        self.tables.recovery.checkpoints.clear(&mut txn)?;
+        self.tables.recovery.sections.clear(&mut txn)?;
+        Ok(txn.commit()?)
+    }
     /// Opens the index and rejects an environment created for another chain or format.
     pub fn open(
         path: impl AsRef<Path>,

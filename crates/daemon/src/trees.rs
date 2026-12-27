@@ -25,6 +25,28 @@ pub(crate) struct TreeTask {
 }
 
 impl TreeTask {
+    /// Follow the durable index independently of ordinary tree construction.
+    pub(crate) async fn run_recovery(self, shutdown: CancellationToken) -> Result<()> {
+        while !shutdown.is_cancelled() {
+            let index = Arc::clone(&self.index);
+            match tokio::task::spawn_blocking(move || index.extend_recovery())
+                .await
+                .wrap_err("recovery tree task panicked")?
+            {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(%error,"recovery tree extension failed; the next check retries")
+                }
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                () = tokio::time::sleep(IDLE) => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Extends the trees until `shutdown`. Each extension runs on a blocking thread and is a
     /// `trees.extend` span. `run` waits for an extension that runs at shutdown, so that no thread
     /// holds the index when it returns.

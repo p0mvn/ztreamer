@@ -1306,3 +1306,61 @@ fn read_encoded_blocks_borrows_exact_headers_and_payloads_across_boundaries() {
     assert!(matches!(error, IndexError::Codec(CodecError::InvalidRecord)));
     assert_eq!(visited, [998, 999, 1_000]);
 }
+
+#[test]
+fn recovery_checkpoints_survive_restart_and_rewind_with_the_index() {
+    use zakura_recovery_primitives::{Pool, SectionLevel, SectionRootsFile, TreeState};
+    use ztreamer_chain::test_utils::mixed_records;
+    let dir = tempfile::tempdir().unwrap();
+    let index = open_index(dir.path());
+    let blocks = mixed_records(141);
+    let state = populate(&index, &blocks, None);
+    assert!(index.extend_recovery().unwrap());
+    assert!(index.latest().unwrap().recovery_state(140).unwrap().is_none());
+    drop(index);
+    let index = open_index(dir.path());
+    assert!(index.extend_recovery().unwrap());
+    assert!(!index.extend_recovery().unwrap());
+    let original = {
+        let snap = index.latest().unwrap();
+        let mut replay = snap.recovery_state(126).unwrap().unwrap();
+        for block in &blocks[127..] {
+            replay.extend(block).unwrap();
+        }
+        let last = snap.recovery_state(140).unwrap().unwrap();
+        assert_eq!(last.trees, replay.trees);
+        let bytes = snap.recovery_sections("Mainnet", 140).unwrap().unwrap();
+        let file = SectionRootsFile::parse(&bytes, "Mainnet", SectionLevel::PRODUCTION).unwrap();
+        for (tree, pool) in last.trees.iter().zip([Pool::Sapling, Pool::Orchard, Pool::Ironwood]) {
+            if let Some(root) = tree.root() {
+                file.check(
+                    pool,
+                    &TreeState {
+                        height: 140,
+                        block_hash: last.block.hash.0,
+                        notes: tree.notes(),
+                        root,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        last
+    };
+    index.clear_recovery().unwrap();
+    while index.extend_recovery().unwrap() {}
+    assert_eq!(index.latest().unwrap().recovery_state(140).unwrap().unwrap().trees, original.trees);
+    let mut replacement = blocks[140].clone();
+    replacement.hash = hash(999);
+    index
+        .replace_mutable_suffix(
+            state.generation(),
+            BlockId::new(139, hash(139)),
+            vec![replacement],
+            None,
+        )
+        .unwrap();
+    assert!(index.latest().unwrap().recovery_state(140).unwrap().is_none());
+    assert!(index.extend_recovery().unwrap());
+    assert_eq!(index.latest().unwrap().recovery_state(140).unwrap().unwrap().block.hash, hash(999));
+}

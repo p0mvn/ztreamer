@@ -59,6 +59,24 @@ impl<'index> IndexSnapshot<'index> {
         Self { txn, tables, state }
     }
 
+    pub(super) fn last_recovery(&self) -> Result<Option<u32>, IndexError> {
+        Ok(self.tables.recovery.checkpoints.last(&self.txn)?.map(|(h, _)| h))
+    }
+    /// Reads recovery trees from the nearest checkpoint. None while catching up.
+    pub fn recovery_state(&self, height: u32) -> Result<Option<super::RecoveryState>, IndexError> {
+        self.tables.recovery.state(&self.txn, self, height)
+    }
+    /// Encodes the section snapshot at the selected durable block.
+    pub fn recovery_sections(
+        &self,
+        network: &str,
+        height: u32,
+    ) -> Result<Option<Vec<u8>>, IndexError> {
+        self.recovery_state(height)?
+            .map(|state| self.tables.recovery.file(&self.txn, network, &state))
+            .transpose()
+    }
+
     /// The state of the index in this snapshot.
     pub const fn state(&self) -> IndexState {
         self.state
