@@ -135,8 +135,10 @@ pub struct CompactTransaction {
     pub fee: u32,
     pub sapling_spends: Vec<Digest>,
     pub sapling_outputs: Vec<CompactSaplingOutput>,
-    /// Orchard recovery spends in wire order. These spends create no Orchard commitments.
+    /// Orchard key-switch spends in wire order. These spends create no Orchard commitments.
     pub orchard_spend_nullifiers: Vec<Digest>,
+    /// Ironwood spends with no paired output, in record order.
+    pub ironwood_spend_nullifiers: Vec<Digest>,
     pub orchard_actions: Vec<CompactShieldedAction>,
     pub ironwood_actions: Vec<CompactShieldedAction>,
 }
@@ -157,12 +159,12 @@ pub const fn v7_compact_fee(fee_delta: i64, is_coinbase: bool) -> u32 {
 }
 
 impl CompactTransaction {
-    /// Returns `true` if the transaction has a Sapling spend or output, or an Orchard or
-    /// Ironwood action, or a standalone Orchard recovery spend.
+    /// Whether the transaction has any shielded spends or outputs, including unpaired spends.
     pub(crate) const fn has_payload(&self) -> bool {
         !self.sapling_spends.is_empty()
             || !self.sapling_outputs.is_empty()
             || !self.orchard_spend_nullifiers.is_empty()
+            || !self.ironwood_spend_nullifiers.is_empty()
             || !self.orchard_actions.is_empty()
             || !self.ironwood_actions.is_empty()
     }

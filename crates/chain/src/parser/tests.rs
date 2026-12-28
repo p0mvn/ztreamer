@@ -273,13 +273,28 @@ fn v7_rejects_malformed_bundle_maps() {
             "an empty v7 Orchard-protocol bundle must be omitted",
         ),
         (
-            "unsupported sapling variant",
+            "incomplete sapling withdrawal",
             encode_v7_tx(&[], &[((2, 1), &[0x00])], &[((2, 1), &[0x01])]),
+            "invalid NU9 PQ shielded operation",
+        ),
+        (
+            "orchard switch without ironwood outputs",
+            encode_v7_tx(&[], &[((3, 1), &[0x00])], &[((3, 1), &[0x01])]),
+            "invalid NU9 PQ shielded operation",
+        ),
+        (
+            "ironwood switch delta without effects",
+            encode_v7_tx(&[((4, 1), 100)], &[], &[]),
+            "invalid NU9 PQ shielded operation",
+        ),
+        (
+            "unsupported sapling variant",
+            encode_v7_tx(&[], &[((2, 2), &[0x00])], &[((2, 2), &[0x01])]),
             "unsupported v7 shielded bundle variant",
         ),
         (
             "unsupported orchard variant",
-            encode_v7_tx(&[], &[((3, 1), &[0x00])], &[((3, 1), &[0x01])]),
+            encode_v7_tx(&[], &[((3, 2), &[0x00])], &[((3, 2), &[0x01])]),
             "unsupported v7 shielded bundle variant",
         ),
         (
@@ -634,6 +649,7 @@ fn reference(transaction: &Transaction, index: u64) -> CompactTransaction {
         txid: transaction.hash(),
         fee,
         orchard_spend_nullifiers: Vec::new(),
+        ironwood_spend_nullifiers: Vec::new(),
         sapling_spends,
         sapling_outputs,
         orchard_actions: transaction.orchard_actions().map(action).collect(),
@@ -684,12 +700,11 @@ fn single_pass_raw_and_zakura_parsers_match_reference_across_versions() {
     ];
     blocks.push(("synthetic-v7-coinbase-sapling", v7_block.zcash_serialize_to_vec().unwrap()));
 
-    // Embedded nodes retain recovery outputs in a separate envelope.
-    for wire in [&include_bytes!("recovery-2.bin")[..], &include_bytes!("recovery-5.bin")[..]] {
-        let recovery = Transaction::zcash_deserialize(wire).unwrap();
-        v7_block.transactions.push(std::sync::Arc::new(recovery));
+    for wire in PQ_SHIELDED {
+        let tx = Transaction::zcash_deserialize(wire).unwrap();
+        v7_block.transactions.push(std::sync::Arc::new(tx));
     }
-    blocks.push(("v7-recovery", v7_block.zcash_serialize_to_vec().unwrap()));
+    blocks.push(("v7-pq-shielded", v7_block.zcash_serialize_to_vec().unwrap()));
 
     for (name, encoded) in blocks {
         let decoded = Block::zcash_deserialize(encoded.as_slice()).unwrap();
@@ -1328,26 +1343,34 @@ fn non_canonical_shielded_commitments_are_rejected_at_ingest() {
     ));
 }
 
+// Wallet wire fixtures preserve all effects and use shortened proof bytes.
+const PQ_SHIELDED: [&[u8]; 4] = [
+    include_bytes!("v7/fixtures/sapling-withdrawal.bin"),
+    include_bytes!("v7/fixtures/orchard-key-switch.bin"),
+    include_bytes!("v7/fixtures/ironwood-key-switch.bin"),
+    include_bytes!("v7/fixtures/mixed-payment.bin"),
+];
+
 #[test]
-fn recovery_adds_only_ironwood_outputs() {
+fn pq_shielded_tracks_spends_without_inventing_outputs() {
     let hash = zakura_chain::transaction::Hash([1; 32]);
-    let mut output = vec![0; 33 + 2 * (96 + 580 + 80 + 1600)];
-    output[0] = 2;
-    let mut input = [1; 96];
-    input[64..].fill(2);
-    for source in [(2, 1), (3, 1)] {
-        let effects = [(source, input.as_slice()), ((4, 1), output.as_slice())];
-        let auth = [(source, &[1][..]), ((4, 1), &[2][..])];
-        let bytes = encode_v7_tx(&[], &effects, &auth);
-        let tx = parse_transaction(&bytes, hash, 0).unwrap();
-        assert_eq!(tx.ironwood_actions.len(), 2);
-        assert!(tx.sapling_outputs.is_empty() && tx.orchard_actions.is_empty());
-        assert_eq!(tx.sapling_spends.len(), if source.0 == 2 { 2 } else { 0 });
-        if source.0 == 3 {
-            assert_eq!(tx.orchard_spend_nullifiers, [[1; 32], [2; 32]]);
-        } else {
-            assert!(tx.orchard_spend_nullifiers.is_empty());
-        }
-        assert!(parse_transaction(&encode_v7_tx(&[], &effects, &auth[1..]), hash, 0).is_err());
+    let [sapling, orchard, ironwood, payment] =
+        PQ_SHIELDED.map(|wire| parse_transaction(wire, hash, 0).unwrap());
+    assert_eq!(sapling.sapling_spends.len(), 2);
+    assert!(sapling.ironwood_actions.is_empty());
+    assert_eq!(orchard.orchard_spend_nullifiers.len(), 10);
+    assert!(orchard.orchard_actions.is_empty());
+    assert!(ironwood.orchard_spend_nullifiers.is_empty());
+    for (tx, records) in [(orchard, 2), (ironwood, 1)] {
+        assert_eq!(tx.ironwood_actions.len(), 2 * records);
+        assert_eq!(tx.ironwood_spend_nullifiers.len(), 8 * records);
+    }
+    assert_eq!(payment.ironwood_actions.len(), 7);
+    assert!(payment.ironwood_spend_nullifiers.is_empty());
+    for old in [
+        include_bytes!("v7/fixtures/retired-2x2.bin").as_slice(),
+        include_bytes!("v7/fixtures/retired-5x5.bin").as_slice(),
+    ] {
+        assert!(parse_transaction(old, hash, 0).is_err());
     }
 }

@@ -17,9 +17,12 @@ Local deviations:
   `ephemeralKeyShifted = 5`. Only builds with the `epk-shift` feature fill it, and other
   builds leave it empty, so their encoded bytes match upstream.
 - `CompactTx.orchardSpendNullifiers = 12` contains the source nullifiers of Orchard
-  withdrawals. Clients tracking Orchard spends must read this field alongside action
+  key switches. Clients tracking Orchard spends must read this field alongside action
   nullifiers. It adds no commitments. Older clients skip this field. Reindex any
   experimental withdrawal blocks stored before this field was added.
+- `CompactTx.ironwoodSpendNullifiers = 13` carries key-switch spends without a
+  paired output. Read these alongside Ironwood actions when tracking spends.
+  Only actions append commitments. Older clients miss unpaired spends.
 - `service.proto`: none.
 
 The diff below reports these local additions on `compact_formats.proto`. Remove them from the

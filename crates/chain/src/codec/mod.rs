@@ -404,6 +404,7 @@ impl CompactBlockRecord {
                 .map(|tx| {
                     64 + 36 * tx.sapling_spends.len() as u128
                         + 34 * tx.orchard_spend_nullifiers.len() as u128
+                        + 34 * tx.ironwood_spend_nullifiers.len() as u128
                         + 128 * tx.sapling_outputs.len() as u128
                         + ACTION_SIZE_BOUND * tx.orchard_actions.len() as u128
                         + ACTION_SIZE_BOUND * tx.ironwood_actions.len() as u128

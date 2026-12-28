@@ -97,6 +97,11 @@ impl CompactBlockRecord {
                             .into_iter()
                             .map(array)
                             .collect::<Result<_, _>>()?,
+                        ironwood_spend_nullifiers: tx
+                            .ironwood_spend_nullifiers
+                            .into_iter()
+                            .map(array)
+                            .collect::<Result<_, _>>()?,
                         orchard_actions: tx
                             .actions
                             .into_iter()
@@ -203,6 +208,11 @@ pub(crate) fn transaction(tx: &CompactTransaction) -> proto::CompactTx {
             .iter()
             .map(|nf| nf.to_vec())
             .collect(),
+        ironwood_spend_nullifiers: tx
+            .ironwood_spend_nullifiers
+            .iter()
+            .map(|nf| nf.to_vec())
+            .collect(),
         actions: tx.orchard_actions.iter().map(action).collect(),
         ironwood_actions: tx.ironwood_actions.iter().map(action).collect(),
         ..Default::default()
@@ -260,6 +270,7 @@ fn transaction_len(tx: &CompactTransaction) -> usize {
         + tx.sapling_spends.len() * SAPLING_SPEND_FIELD_LEN
         + tx.sapling_outputs.len() * SAPLING_OUTPUT_FIELD_LEN
         + tx.orchard_spend_nullifiers.len() * BYTES_32_FIELD_LEN
+        + tx.ironwood_spend_nullifiers.len() * BYTES_32_FIELD_LEN
         + actions_len(&tx.orchard_actions)
         + actions_len(&tx.ironwood_actions)
 }
@@ -367,6 +378,9 @@ fn encode_transaction(bytes: &mut Vec<u8>, tx: &CompactTransaction, tx_len: usiz
     }
     for nf in &tx.orchard_spend_nullifiers {
         put_fixed_bytes::<12, _>(bytes, nf);
+    }
+    for nf in &tx.ironwood_spend_nullifiers {
+        put_fixed_bytes::<13, _>(bytes, nf);
     }
 }
 

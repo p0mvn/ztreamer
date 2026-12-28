@@ -35,6 +35,10 @@ impl<'a> Reader<'a> {
         Self { bytes, offset: 0, base_offset }
     }
 
+    pub(crate) fn since(&self, start: usize) -> &'a [u8] {
+        &self.bytes[start - self.base_offset..self.offset]
+    }
+
     pub(crate) const fn offset(&self) -> usize {
         self.base_offset + self.offset
     }

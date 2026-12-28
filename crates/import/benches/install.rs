@@ -66,6 +66,7 @@ impl BenchRange {
                     txid: zakura_chain::transaction::Hash(hash(height).0),
                     fee: 0,
                     orchard_spend_nullifiers: Vec::new(),
+                    ironwood_spend_nullifiers: Vec::new(),
                     sapling_spends: Vec::new(),
                     sapling_outputs,
                     orchard_actions: Vec::new(),

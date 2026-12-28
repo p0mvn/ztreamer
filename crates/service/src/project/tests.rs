@@ -146,7 +146,7 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
 fn encoded_projection_gives_the_bytes_of_the_decoded_projection() {
     let mut records = mixed_records(20);
     records.push(every_pool_record());
-    records.push(orchard_recovery_record());
+    records.push(key_switch_record());
     let pool_types = [
         proto::PoolType::Sapling as i32,
         proto::PoolType::Orchard as i32,
@@ -186,7 +186,7 @@ fn encoded_projection_refuses_a_truncated_block() {
 fn project_encoded_block_into_reuses_scratch_and_matches_decoded_projection() {
     let mut records = mixed_records(20);
     records.push(every_pool_record());
-    records.push(orchard_recovery_record());
+    records.push(key_switch_record());
     // Add single-pool and spend-only records to exercise passthrough and zero-alloc nullifiers.
     let mut sapling_spend_only = every_pool_record();
     sapling_spend_only.transactions[0].sapling_outputs.clear();
@@ -1016,20 +1016,20 @@ fn an_empty_mempool_projects_to_nothing() {
     assert!(compact_mempool_txs(&[], all_pools(), &[vec![1]]).unwrap().is_empty());
 }
 
-/// A record with one transaction that has data in each shielded pool.
-fn orchard_recovery_record() -> CompactBlockRecord {
+fn key_switch_record() -> CompactBlockRecord {
     let mut record = every_pool_record();
     let tx = &mut record.transactions[0];
     tx.sapling_spends.clear();
     tx.sapling_outputs.clear();
     tx.orchard_actions.clear();
     tx.orchard_spend_nullifiers = vec![[3; 32], [4; 32]];
+    tx.ironwood_spend_nullifiers = vec![[7; 32], [8; 32]];
     record
 }
 
 #[test]
-fn orchard_recovery_spends_are_visible_without_adding_orchard_leaves() {
-    let record = orchard_recovery_record();
+fn key_switch_spends_are_visible_only_in_the_requested_pool() {
+    let record = key_switch_record();
     let orchard =
         PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap();
     let ironwood =
@@ -1043,6 +1043,8 @@ fn orchard_recovery_spends_are_visible_without_adding_orchard_leaves() {
         assert_eq!(convert_transaction(&record.transactions[0], orchard).as_ref(), Some(tx));
         let destination = project_block(record.to_proto(), ironwood, nullifiers);
         assert!(destination.vtx[0].orchard_spend_nullifiers.is_empty());
+        assert_eq!(destination.vtx[0].ironwood_spend_nullifiers, [vec![7; 32], vec![8; 32]]);
+        assert!(tx.ironwood_spend_nullifiers.is_empty());
     }
 }
 
@@ -1057,6 +1059,7 @@ fn every_pool_record() -> CompactBlockRecord {
             txid: transaction::Hash([6; 32]),
             fee: 20_000,
             orchard_spend_nullifiers: Vec::new(),
+            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends: vec![[7; 32]],
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [8; 32],

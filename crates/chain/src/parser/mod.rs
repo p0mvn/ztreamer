@@ -370,9 +370,12 @@ pub fn parse_zakura_block(
 
     let mut transactions = BlockTransactions::new(height);
     for (index, transaction) in block.transactions().enumerate() {
-        // Recovery outputs live in the envelope, outside the ordinary action list.
-        if let Some(recovery) = transaction.recovery() {
-            let compact = parse_transaction(recovery.as_bytes(), transaction.hash(), index as u64)
+        // Share the compact projection with the raw parser for NU9 operations.
+        if transaction.contains_pq_shielded_bundles() {
+            use zakura_chain::serialization::ZcashSerialize;
+            let bytes =
+                transaction.zcash_serialize_to_vec().expect("decoded transaction serializes");
+            let compact = parse_transaction(&bytes, transaction.hash(), index as u64)
                 .map_err(|source| CompactParseError::Transaction { height, index, source })?;
             transactions.push(compact)?;
             continue;
@@ -418,6 +421,7 @@ pub fn parse_zakura_block(
             txid: transaction.hash(),
             fee,
             orchard_spend_nullifiers: Vec::new(),
+            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends,
             sapling_outputs,
             orchard_actions,
@@ -481,6 +485,7 @@ fn parse_transaction_from(
     txid: transaction::Hash,
     index: u64,
 ) -> Result<CompactTransaction, TransactionParseError> {
+    let start = reader.offset();
     let header = reader.u32()?;
     let version = header & 0x7fff_ffff;
     let overwintered = header >> 31 != 0;
@@ -489,6 +494,7 @@ fn parse_transaction_from(
         txid,
         fee: 0,
         orchard_spend_nullifiers: Vec::new(),
+        ironwood_spend_nullifiers: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),
@@ -540,7 +546,7 @@ fn parse_transaction_from(
         (7, true) => {
             reader.version_group(V7_GROUP_ID)?;
             reader.skip(V7_HEADER_COMMON_BYTES)?;
-            v7::parse_v7_bundles(reader, &mut compact)?;
+            v7::parse_v7_bundles(reader, start, &mut compact)?;
         }
         _ => return Err(TransactionParseError::UnsupportedHeader { header }),
     }

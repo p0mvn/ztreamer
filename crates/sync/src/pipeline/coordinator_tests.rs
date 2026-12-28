@@ -125,6 +125,7 @@ fn prepared(height: u32) -> ParsedCompactBlock {
             txid: transaction::Hash(hash(height).0),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
+            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends: vec![hash(height).0],
             sapling_outputs: vec![
                 CompactSaplingOutput {
