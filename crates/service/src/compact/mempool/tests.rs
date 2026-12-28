@@ -558,8 +558,10 @@ async fn refresh_error_is_cached_for_refresh_interval() {
 
 #[test]
 fn refresh_emits_mempool_refresh_root_spans() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
     let ((), lines) = capture_spans(|| {
+        // The driver wakes callers before dropping its refresh span. Shut down
+        // its workers before capture_spans reads the final close event.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let backend = CountingMempool::new(vec![sapling_tx()]);
             let (service, snapshots, _dir) = counting_service(backend.clone());
