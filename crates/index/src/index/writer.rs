@@ -298,15 +298,15 @@ impl<'env> IndexWriter<'env> {
         self.state.tree_sizes = tree_sizes;
     }
 
-    /// Deletes the tree rows above `ancestor` if the trees reach above it, and lowers the tree
-    /// height to `ancestor`. `sizes` are the tree sizes at the end of `ancestor`. A reorg calls it
-    /// before it replaces the blocks above `ancestor`.
+    /// Deletes the tree rows and recovery rows above `ancestor` if they reach above it, and lowers
+    /// the tree height to `ancestor`. `sizes` are the tree sizes at the end of `ancestor`. A reorg
+    /// calls it before it replaces the blocks above `ancestor`.
     pub(crate) fn truncate_trees(
         &mut self,
         ancestor: u32,
         sizes: TreeSizes,
     ) -> Result<(), IndexError> {
-        self.tables.recovery.rewind(&mut self.txn, ancestor)?;
+        self.tables.rewind_recovery(&mut self.txn, ancestor)?;
         let metadata = self.tables.metadata;
         if metadata.get_trees_through(&self.txn)?.is_none_or(|through| through <= ancestor) {
             return Ok(());

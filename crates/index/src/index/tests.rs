@@ -4,9 +4,10 @@ use crate::{
     ingest::OrderedBuilder,
     test_utils::{open_index, populate},
 };
+use zakura_recovery_primitives::{Pool, SectionLevel, SectionRootsFile, TreeState};
 use ztreamer_chain::{
     codec::{CodecError, ProtobufBlockRecord, StoredBlock, decode_range_record, encode_range},
-    test_utils::{hash, parsed, record},
+    test_utils::{hash, mixed_records, parsed, record},
 };
 use ztreamer_snapshot::manifest_entry::{BlobDigest, BlobMismatch};
 
@@ -1309,18 +1310,16 @@ fn read_encoded_blocks_borrows_exact_headers_and_payloads_across_boundaries() {
 
 #[test]
 fn recovery_checkpoints_survive_restart_and_rewind_with_the_index() {
-    use zakura_recovery_primitives::{Pool, SectionLevel, SectionRootsFile, TreeState};
-    use ztreamer_chain::test_utils::mixed_records;
     let dir = tempfile::tempdir().unwrap();
     let index = open_index(dir.path());
     let blocks = mixed_records(141);
     let state = populate(&index, &blocks, None);
-    assert!(index.extend_recovery().unwrap());
-    assert!(index.latest().unwrap().recovery_state(140).unwrap().is_none());
+    let ext = index.extend_recovery().unwrap().unwrap();
+    assert_eq!((ext.start_height, ext.end_height, ext.blocks), (0, 140, 141));
+    assert!(index.extend_recovery().unwrap().is_none());
     drop(index);
     let index = open_index(dir.path());
-    assert!(index.extend_recovery().unwrap());
-    assert!(!index.extend_recovery().unwrap());
+    assert!(index.extend_recovery().unwrap().is_none());
     let original = {
         let snap = index.latest().unwrap();
         let mut replay = snap.recovery_state(126).unwrap().unwrap();
@@ -1348,7 +1347,7 @@ fn recovery_checkpoints_survive_restart_and_rewind_with_the_index() {
         last
     };
     index.clear_recovery().unwrap();
-    while index.extend_recovery().unwrap() {}
+    while index.extend_recovery().unwrap().is_some() {}
     assert_eq!(index.latest().unwrap().recovery_state(140).unwrap().unwrap().trees, original.trees);
     let mut replacement = blocks[140].clone();
     replacement.hash = hash(999);
@@ -1361,6 +1360,39 @@ fn recovery_checkpoints_survive_restart_and_rewind_with_the_index() {
         )
         .unwrap();
     assert!(index.latest().unwrap().recovery_state(140).unwrap().is_none());
-    assert!(index.extend_recovery().unwrap());
+    let rebuilt = index.extend_recovery().unwrap().unwrap();
+    // Rewinding at 139 drops the non-stride end checkpoint 140, so extension resumes after 128.
+    assert_eq!((rebuilt.start_height, rebuilt.end_height), (129, 140));
     assert_eq!(index.latest().unwrap().recovery_state(140).unwrap().unwrap().block.hash, hash(999));
+}
+
+#[test]
+fn recovery_format_mismatch_clears_and_rebuilds_and_continuity_checks_recovery_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = open_index(dir.path());
+    let blocks = mixed_records(1_050);
+    populate(&index, &blocks, Some(999));
+    let ext = index.extend_recovery().unwrap().unwrap();
+    assert_eq!((ext.start_height, ext.end_height, ext.blocks), (0, 1_049, 1_050));
+    assert!(index.latest().unwrap().recovery_state(1_000).unwrap().is_some());
+
+    // Changing the stored format marker clears derived tables on reopen without losing blocks.
+    {
+        let mut txn = index.env.write_txn().unwrap();
+        index.tables.metadata.put_recovery_format(&mut txn, b"v0:old").unwrap();
+        txn.commit().unwrap();
+    }
+    drop(index);
+    let index = open_index(dir.path());
+    assert_eq!(index.latest().unwrap().recovery_through().unwrap(), None);
+    let rebuilt = index.extend_recovery().unwrap().unwrap();
+    assert_eq!((rebuilt.start_height, rebuilt.end_height), (0, 1_049));
+
+    // A checkpoint above the durable tip fails verify_continuity.
+    {
+        let mut txn = index.env.write_txn().unwrap();
+        index.tables.recovery_checkpoints.put(&mut txn, 1_050, b"bad").unwrap();
+        txn.commit().unwrap();
+    }
+    assert!(matches!(index.latest().unwrap().verify_continuity(), Err(IndexError::Metadata)));
 }

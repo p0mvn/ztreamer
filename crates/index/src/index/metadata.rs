@@ -42,6 +42,10 @@
 //! `"trees"`, 4 bytes: the last height that the note commitment trees of the index reach, a `u32`.
 //! An index with no tree rows has no `"trees"` row. The row is not part of the state, so a tree
 //! write does not change the generation.
+//!
+//! `"recovery_format"`, UTF-8 bytes: the format and construction identifier of the derived
+//! `recovery_checkpoints` and `recovery_sections` tables. [`Index::open`](super::Index::open)
+//! clears both tables and rewrites this row when it is absent or different.
 
 use heed::{Database, RoTxn, RwTxn, types::Bytes};
 use zakura_chain::block;
@@ -55,6 +59,9 @@ use ztreamer_chain::codec::TreeSizes;
 const STATE: &[u8] = b"state";
 const IDENTITY: &[u8] = b"identity";
 const TREES: &[u8] = b"trees";
+const RECOVERY_FORMAT: &[u8] = b"recovery_format";
+/// Format and construction identifier for `recovery_checkpoints` and `recovery_sections`.
+pub(crate) const RECOVERY_FORMAT_VERSION: &[u8] = b"v1:salt_f57767e1";
 /// The bytes of the identity before the genesis hash: the schema version and the fixed policy.
 const POLICY_BYTES: usize = 16;
 const STATE_V1: u8 = 1;
@@ -104,6 +111,23 @@ impl Metadata {
             None => drop(self.0.delete(txn, TREES)?),
         }
         Ok(())
+    }
+
+    /// Reads the stored format version of the derived recovery tables.
+    pub(crate) fn get_recovery_format<'txn>(
+        &self,
+        txn: &'txn RoTxn<'_>,
+    ) -> Result<Option<&'txn [u8]>, IndexError> {
+        Ok(self.0.get(txn, RECOVERY_FORMAT)?)
+    }
+
+    /// Records the format version of the derived recovery tables.
+    pub(crate) fn put_recovery_format(
+        &self,
+        txn: &mut RwTxn<'_>,
+        format: &[u8],
+    ) -> Result<(), IndexError> {
+        Ok(self.0.put(txn, RECOVERY_FORMAT, format)?)
     }
 
     /// Stores the identity of a new index, and rejects an index made for another chain or with

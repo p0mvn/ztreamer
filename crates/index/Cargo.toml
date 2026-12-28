@@ -24,7 +24,7 @@ sapling-crypto.workspace = true
 thiserror = "2"
 tonic = "0.14.6"
 zakura-chain.workspace = true
-zakura-recovery-primitives = "=8.0.0-alpha.8"
+zakura-recovery-primitives.workspace = true
 ztreamer-chain = { path = "../chain", version = "0.4.5" }
 ztreamer-snapshot = { path = "../snapshot", version = "0.4.5" }
 

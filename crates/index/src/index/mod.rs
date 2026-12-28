@@ -10,13 +10,15 @@
 //! metadata        "state"                   IndexState, 62 or 67 bytes
 //!                 "identity"                chain identity and fixed policy
 //!                 "trees"                   the last height of the tree rows, u32
+//!                 "recovery_format"         format version of the recovery tables
 //! sealed_ranges   first height, u32         one packed range of RANGE_SIZE records
 //! mutable_blocks  height, u32               one encoded CompactBlockRecord
 //! hash_to_height  block hash, 32 bytes      height, u32
 //! range_meta      first height, u32         one RangeMeta record for a sealed range
 //! tree_nodes      pool, level, index        one stored node of a note commitment tree
 //! tree_lows       pool, height, u32         the low frontier of a pool at the end of a block
-//! recovery_*      height, u32               recovery checkpoints and completed sections
+//! recovery_checkpoints height, u32          sparse recovery frontier checkpoints
+//! recovery_sections    height, u32          completed recovery section roots
 //! ```
 //!
 //! `index/tree_tables.rs` gives the keys of the two tree tables, and the
@@ -80,15 +82,20 @@
 //!   durable tip, and no other blocks. An index with no `"trees"` row has no tree rows. A reorg
 //!   that replaces blocks at or below the `"trees"` height deletes their tree rows and lowers it
 //!   to the common ancestor, in the same commit.
-//! - An empty index has no state row, and its block tables and `range_meta` are empty.
+//! - The recovery checkpoints and completed sections describe blocks from 0 to the last
+//!   checkpoint height, which is at most the durable tip, and no section row lies above the last
+//!   checkpoint. A reorg deletes recovery rows above the common ancestor in the same commit.
+//! - An empty index has no state row, and its block tables, `range_meta`, tree tables, and
+//!   recovery tables are empty.
 //!
 //! # Writes and generations
 //!
 //! Each write is one LMDB write transaction. It changes the tables, then it commits. If a write
 //! fails, LMDB discards all of its changes. Each commit increases the generation by 1, except
-//! [`Index::put_range_meta`] and [`Index::extend_trees`]: range metadata and tree rows are not
-//! part of what a reader sees at a generation, so writing them does not invalidate the readers
-//! of the current generation. An install writes a
+//! [`Index::put_range_meta`], [`Index::extend_trees`], [`Index::extend_recovery`], and
+//! [`Index::clear_recovery`]: range metadata, tree rows, and derived recovery rows are not part
+//! of what a reader sees at a generation, so writing them does not invalidate the readers of the
+//! current generation. An install writes a
 //! `range_meta` row and a range in one commit. Thus an install increases the generation.
 //!
 //! An LMDB read transaction sees one committed state. Each read goes through an [`IndexSnapshot`]:
@@ -109,7 +116,12 @@
 //! - the hash entry of each mutable row, and of the first and the last block of each range,
 //! - the tip hash and the tree sizes in the state,
 //! - that each `range_meta` key is the start of a sealed range,
-//! - that the tree rows reach no block above the durable tip.
+//! - that the tree rows reach no block above the durable tip,
+//! - that the recovery checkpoints reach no block above the durable tip and no recovery section
+//!   row lies above the last checkpoint.
+//!
+//! If `"recovery_format"` is absent or does not match the current build, [`Index::open`] clears
+//! both derived recovery tables and writes the current version so they rebuild automatically.
 //!
 //! It does not decode the blocks inside a range. Thus it does not examine their chain links or
 //! their hash entries. The range encoder checks the chain links when it writes the range. An
@@ -144,7 +156,6 @@ mod error;
 mod metadata;
 pub mod range_meta;
 mod recovery;
-pub use recovery::RecoveryState;
 mod snapshot;
 mod state;
 mod tables;
@@ -158,6 +169,7 @@ pub use checked_range::{CheckedRange, RangeCheckError};
 pub use error::{IndexError, TreeError};
 use metadata::Metadata;
 use range_meta::RangeMeta;
+pub use recovery::{RecoveryExtension, RecoveryState};
 pub use snapshot::IndexSnapshot;
 pub use state::{BlockId, ChainIdentity, IndexState};
 use tables::{SealedRange, Tables, range_start};
@@ -180,7 +192,7 @@ pub const SCHEMA_VERSION: u32 = if ztreamer_chain::epk_shift::ENABLED { 2 } else
 pub const PERSIST_DEPTH: u32 = 10;
 pub const SEAL_DEPTH: u32 = 100;
 
-/// Ztreamer's seven-database LMDB index.
+/// Ztreamer's nine-database LMDB index.
 pub struct Index {
     env: Env,
     tables: Tables,
@@ -193,18 +205,6 @@ impl std::fmt::Debug for Index {
 }
 
 impl Index {
-    /// Extend the recovery index by one batch. Returns false when caught up.
-    pub fn extend_recovery(&self) -> Result<bool, IndexError> {
-        recovery::extend(self)
-    }
-
-    /// Discard only derived recovery data. The next extension starts at genesis.
-    pub fn clear_recovery(&self) -> Result<(), IndexError> {
-        let mut txn = self.env.write_txn()?;
-        self.tables.recovery.checkpoints.clear(&mut txn)?;
-        self.tables.recovery.sections.clear(&mut txn)?;
-        Ok(txn.commit()?)
-    }
     /// Opens the index and rejects an environment created for another chain or format.
     pub fn open(
         path: impl AsRef<Path>,
@@ -254,6 +254,11 @@ impl Index {
         let mut txn = env.write_txn()?;
         let tables = Tables::open(&env, &mut txn)?;
         check(&tables.metadata, &mut txn)?;
+        if tables.metadata.get_recovery_format(&txn)? != Some(metadata::RECOVERY_FORMAT_VERSION) {
+            tables.recovery_checkpoints.clear(&mut txn)?;
+            tables.recovery_sections.clear(&mut txn)?;
+            tables.metadata.put_recovery_format(&mut txn, metadata::RECOVERY_FORMAT_VERSION)?;
+        }
         txn.commit()?;
 
         let index = Self { env, tables };
@@ -353,6 +358,27 @@ impl Index {
         let extension = rows.write(&mut txn, self.tables)?;
         txn.commit()?;
         Ok(extension)
+    }
+
+    /// Extends the derived recovery trees by one bounded batch and writes checkpoints and
+    /// completed section roots in one commit. Returns `None` when caught up to the durable tip.
+    ///
+    /// Reads a bounded batch up to 50 ranges, 2 million commitments, or 128 MiB of encoded input
+    /// and drops the LMDB read transaction before hashing. The commit does not advance the
+    /// generation. If a reorg replaced the blocks or another writer committed first, fails with
+    /// [`TreeError::Moved`] and writes nothing.
+    pub fn extend_recovery(&self) -> Result<Option<RecoveryExtension>, IndexError> {
+        recovery::extend(self)
+    }
+
+    /// Discards only derived recovery data and resets the format marker. The next extension
+    /// rebuilds from genesis without downloading blocks again.
+    pub fn clear_recovery(&self) -> Result<(), IndexError> {
+        let mut txn = self.env.write_txn()?;
+        self.tables.recovery_checkpoints.clear(&mut txn)?;
+        self.tables.recovery_sections.clear(&mut txn)?;
+        self.tables.metadata.put_recovery_format(&mut txn, metadata::RECOVERY_FORMAT_VERSION)?;
+        Ok(txn.commit()?)
     }
 
     /// Sets the tip of an empty index to `tip`, with `tree_sizes`, as if sealed ranges cover

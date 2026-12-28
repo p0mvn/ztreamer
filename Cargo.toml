@@ -37,6 +37,7 @@ incrementalmerkletree = { version = "0.8.2", features = ["legacy-api"] }
 sapling-crypto = { version = "=8.0.0-alpha.3", package = "zakura-sapling-crypto" }
 pasta_curves = { version = "=8.0.0-alpha.3", package = "zakura-pasta-curves" }
 zcash_primitives = { version = "=8.0.0-alpha.3", package = "zakura-primitives" }
+zakura-recovery-primitives = "=8.0.0-alpha.9"
 
 [profile.ci-rust]
 inherits = "dev"

@@ -7,8 +7,9 @@ use sapling_crypto::Node as SaplingNode;
 use zakura_chain::block;
 
 use super::{
-    IndexError, IndexState, RANGE_SIZE, TreeError,
+    IndexError, IndexState, RANGE_SIZE, RecoveryState, TreeError,
     range_meta::RangeMeta,
+    recovery,
     tables::{SealedRange, Tables, range_start},
     tree_run::OrchardNode,
     tree_tables::pool_size,
@@ -59,22 +60,45 @@ impl<'index> IndexSnapshot<'index> {
         Self { txn, tables, state }
     }
 
-    pub(super) fn last_recovery(&self) -> Result<Option<u32>, IndexError> {
-        Ok(self.tables.recovery.checkpoints.last(&self.txn)?.map(|(h, _)| h))
+    /// Returns the last height covered by a recovery checkpoint, if any.
+    pub fn recovery_through(&self) -> Result<Option<u32>, IndexError> {
+        self.last_recovery()
     }
-    /// Reads recovery trees from the nearest checkpoint. None while catching up.
-    pub fn recovery_state(&self, height: u32) -> Result<Option<super::RecoveryState>, IndexError> {
-        self.tables.recovery.state(&self.txn, self, height)
+
+    pub(crate) fn last_recovery(&self) -> Result<Option<u32>, IndexError> {
+        Ok(self.tables.recovery_checkpoints.last(&self.txn)?.map(|(h, _)| h))
     }
+
+    pub(crate) fn recovery_checkpoint_at_or_below(
+        &self,
+        height: u32,
+    ) -> Result<Option<(u32, &[u8])>, IndexError> {
+        self.tables.recovery_checkpoints.get_at_or_below(&self.txn, height)
+    }
+
+    pub(crate) fn recovery_section_rows_through(
+        &self,
+        height: u32,
+    ) -> Result<Vec<(u32, &[u8])>, IndexError> {
+        self.tables
+            .recovery_sections
+            .range_through(&self.txn, height)?
+            .map(|row| row.map_err(IndexError::from))
+            .collect()
+    }
+
+    /// Reads recovery trees from the nearest checkpoint. Returns `None` while catching up.
+    pub fn recovery_state(&self, height: u32) -> Result<Option<RecoveryState>, IndexError> {
+        recovery::state(self, height)
+    }
+
     /// Encodes the section snapshot at the selected durable block.
     pub fn recovery_sections(
         &self,
         network: &str,
         height: u32,
     ) -> Result<Option<Vec<u8>>, IndexError> {
-        self.recovery_state(height)?
-            .map(|state| self.tables.recovery.file(&self.txn, network, &state))
-            .transpose()
+        self.recovery_state(height)?.map(|state| recovery::file(self, network, &state)).transpose()
     }
 
     /// The state of the index in this snapshot.
@@ -319,22 +343,31 @@ impl<'index> IndexSnapshot<'index> {
             range_meta,
             tree_nodes,
             tree_lows,
+            recovery_checkpoints,
+            recovery_sections,
             ..
         } = self.tables;
         let state = self.state;
         let trees_through = self.trees_through()?;
+        let last_checkpoint = recovery_checkpoints.last(txn)?.map(|(height, _)| height);
+        let last_section = recovery_sections.last(txn)?.map(|(height, _)| height);
         let Some(tip) = state.durable_tip else {
             if self.tables.has_blocks(txn)?
                 || !range_meta.starts(txn)?.is_empty()
                 || trees_through.is_some()
                 || !tree_nodes.is_empty(txn)?
                 || !tree_lows.is_empty(txn)?
+                || last_checkpoint.is_some()
+                || last_section.is_some()
             {
                 return Err(IndexError::Metadata);
             }
             return Ok(());
         };
-        if trees_through.is_some_and(|through| through > tip.height) {
+        if trees_through.is_some_and(|through| through > tip.height)
+            || last_checkpoint.is_some_and(|height| height > tip.height)
+            || last_section.is_some_and(|height| last_checkpoint.is_none_or(|cp| height > cp))
+        {
             return Err(IndexError::Metadata);
         }
         for start in range_meta.starts(txn)? {
