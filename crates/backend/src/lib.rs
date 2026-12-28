@@ -25,6 +25,6 @@ pub use state_backend::{
     BlockHandle, MinedTransaction, RawMinedTransaction, StandardFee, StateBackend, Subtrees,
     TransactionHandle, TreeState,
 };
-pub use submission::{Rejection, Submission};
+pub use submission::{RPC_DESERIALIZATION_ERROR, Rejection, Submission};
 pub use transparent_address::{ParseTransparentAddressError, PqLock, TransparentAddress};
 pub use utxo::{AddressUtxo, AddressUtxoOutput};

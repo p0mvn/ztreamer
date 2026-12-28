@@ -19,7 +19,10 @@ use eyre::{Result, WrapErr};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, Span, field::Empty};
 use zakura_chain::parameters::Network;
-use ztreamer_protocol::{EncodedRangeServer, replicate::replicator_server::ReplicatorServer};
+use ztreamer_protocol::{
+    EncodedRangeServer, recovery::recovery_server::RecoveryServer,
+    replicate::replicator_server::ReplicatorServer,
+};
 use ztreamer_replicator::{RangeMetaFiller, ReplicatorService};
 use ztreamer_service::CompactService;
 use ztreamer_sync::head::{CanonicalBlockSource, HeadFollower, HeadSyncError};
@@ -194,9 +197,7 @@ impl Launcher {
         let router = add_reflection(
             grpc_server
                 .add_service(health_service)
-                .add_service(ztreamer_protocol::recovery::recovery_server::RecoveryServer::new(
-                    compact.clone(),
-                ))
+                .add_service(RecoveryServer::new(compact.clone()))
                 .add_service(EncodedRangeServer::new(compact))
                 .add_service(ReplicatorServer::new(replicator)),
         )?;

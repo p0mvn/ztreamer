@@ -6,6 +6,7 @@ use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status};
 use ztreamer_protocol::{
     EncodedBlockRangeFrames, EncodedCompactBlock, EncodedRangeFrames, RpcStream, proto,
+    recovery::{self, recovery_server::Recovery},
     wire::compact_tx_streamer_server::CompactTxStreamer,
 };
 
@@ -213,5 +214,24 @@ impl EncodedBlockRangeFrames for CompactService {
         request: Request<proto::BlockRange>,
     ) -> Result<EncodedRangeFrames, Status> {
         self.encoded_range_frames(request, true).await
+    }
+}
+
+#[tonic::async_trait]
+impl Recovery for CompactService {
+    type GetRecoverySectionRootsStream = RpcStream<recovery::SectionChunk>;
+
+    async fn get_recovery_tree_state(
+        &self,
+        request: Request<recovery::Block>,
+    ) -> Result<Response<recovery::TreeState>, Status> {
+        Ok(Response::new(self.recovery_tree_state(request.into_inner()).await?))
+    }
+
+    async fn get_recovery_section_roots(
+        &self,
+        request: Request<recovery::SectionRequest>,
+    ) -> Result<Response<Self::GetRecoverySectionRootsStream>, Status> {
+        Ok(Response::new(self.recovery_section_roots(request.into_inner()).await?))
     }
 }

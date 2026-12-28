@@ -1,6 +1,7 @@
 //! Bounded, reorg-safe in-memory RPC caches and single-flight coalescing for
 //! [`CompactService`](super::CompactService).
 
+mod recovery;
 mod transaction;
 mod tree_state;
 
@@ -23,6 +24,7 @@ use ztreamer_sync::head::ServingSnapshot;
 use super::work_limit::WORK_ADMISSION_TIMEOUT;
 
 pub(crate) use self::{
+    recovery::{RecoveryCache, RecoveryTreeFlightKey},
     transaction::{BlockCheck, TransactionCache},
     tree_state::{TreeStateCache, TreeStateSource},
 };

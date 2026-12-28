@@ -59,9 +59,15 @@ pub const DEFAULT_MAX_CONCURRENT_TREE_STATE: NonZeroUsize = NonZeroUsize::new(16
 pub const DEFAULT_MAX_CONCURRENT_UNARY_BLOCK: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 /// The default number of `SendTransaction` requests that run at a time. Each submission carries up
-/// to 2 MB, deserializes the transaction, and invokes node validation; 16 bounds in-flight payload
+/// to 2 MB and is forwarded to the node for parsing and validation; 16 bounds in-flight payload
 /// memory and submission pressure.
 pub const DEFAULT_MAX_CONCURRENT_SEND_TRANSACTION: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
+/// The default number of recovery RPC requests (`GetRecoveryTreeState` misses and
+/// `GetRecoverySectionRoots` streams) that run at a time. Section streams hold a slot until
+/// the stream completes or drops; 8 bounds concurrent snapshot buffers and replay work
+/// independently from `GetTreeState`.
+pub const DEFAULT_MAX_CONCURRENT_RECOVERY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 /// How long a request waits for a slot in its work class before it fails with `UNAVAILABLE`, as in
 /// `lightwalletd`. The deadline or the cancel of the client ends the wait sooner: tonic drops the
@@ -305,6 +311,8 @@ pub(crate) enum WorkClass {
     UnaryBlock,
     /// `SendTransaction` submissions.
     SendTransaction,
+    /// `GetRecoveryTreeState` misses and `GetRecoverySectionRoots` streams.
+    Recovery,
 }
 
 impl WorkClass {
@@ -318,15 +326,18 @@ impl WorkClass {
             Self::TreeState => "tree_state",
             Self::UnaryBlock => "unary_block",
             Self::SendTransaction => "send_transaction",
+            Self::Recovery => "recovery",
         }
     }
 
     /// Maximum queued waiters allowed behind active slots for this class. Variable-sized request
     /// payloads (`Mempool`, `SendTransaction`) use a tighter 1x queue bound to limit retained
-    /// request memory while saturated; small fixed-size requests allow a 4x burst queue.
+    /// request memory while saturated; recovery requests retain snapshot buffers and use a 2x
+    /// bound; small fixed-size requests allow a 4x burst queue.
     const fn max_waiters(self, limit: NonZeroUsize) -> usize {
         match self {
             Self::Mempool | Self::SendTransaction => limit.get(),
+            Self::Recovery => limit.get().saturating_mul(2),
             Self::Ranges
             | Self::MempoolStream
             | Self::Address
@@ -348,9 +359,10 @@ impl WorkClass {
 /// clones of a service. `None` sets no limit for a class. Start from [`Self::default`] and
 /// override individual classes with the `with_*` builders.
 ///
-/// Currently [`Self::ranges`], [`Self::mempool`], and [`Self::unary_block`] are enforced by
-/// `CompactService`; the remaining classes are defined here for follow-up changes that wire them
-/// into their handlers and CLI flags.
+/// Currently [`Self::ranges`], [`Self::mempool`], [`Self::unary_block`],
+/// [`Self::send_transaction`], and [`Self::recovery`] are enforced by `CompactService`; the
+/// remaining classes are defined here for follow-up changes that wire them into their handlers and
+/// CLI flags.
 ///
 /// ```
 /// use std::num::NonZeroUsize;
@@ -371,6 +383,7 @@ pub struct WorkLimits {
     tree_state: Option<NonZeroUsize>,
     unary_block: Option<NonZeroUsize>,
     send_transaction: Option<NonZeroUsize>,
+    recovery: Option<NonZeroUsize>,
 }
 
 impl WorkLimits {
@@ -388,6 +401,8 @@ impl WorkLimits {
     pub const DEFAULT_UNARY_BLOCK: NonZeroUsize = DEFAULT_MAX_CONCURRENT_UNARY_BLOCK;
     /// Default limit for [`Self::send_transaction`].
     pub const DEFAULT_SEND_TRANSACTION: NonZeroUsize = DEFAULT_MAX_CONCURRENT_SEND_TRANSACTION;
+    /// Default limit for [`Self::recovery`].
+    pub const DEFAULT_RECOVERY: NonZeroUsize = DEFAULT_MAX_CONCURRENT_RECOVERY;
 
     /// Sets the maximum concurrent block-range streams. `None` sets no limit.
     #[must_use]
@@ -439,6 +454,13 @@ impl WorkLimits {
         self
     }
 
+    /// Sets the maximum concurrent recovery RPC requests. `None` sets no limit.
+    #[must_use]
+    pub const fn with_recovery(mut self, limit: Option<NonZeroUsize>) -> Self {
+        self.recovery = limit;
+        self
+    }
+
     /// Returns the block-range concurrency limit, or `None` when unlimited.
     pub const fn ranges(self) -> Option<NonZeroUsize> {
         self.ranges
@@ -473,6 +495,11 @@ impl WorkLimits {
     pub const fn send_transaction(self) -> Option<NonZeroUsize> {
         self.send_transaction
     }
+
+    /// Returns the recovery RPC concurrency limit, or `None` when unlimited.
+    pub const fn recovery(self) -> Option<NonZeroUsize> {
+        self.recovery
+    }
 }
 
 impl Default for WorkLimits {
@@ -486,6 +513,7 @@ impl Default for WorkLimits {
             tree_state: Some(Self::DEFAULT_TREE_STATE),
             unary_block: Some(Self::DEFAULT_UNARY_BLOCK),
             send_transaction: Some(Self::DEFAULT_SEND_TRANSACTION),
+            recovery: Some(Self::DEFAULT_RECOVERY),
         }
     }
 }
@@ -501,6 +529,7 @@ pub(crate) struct WorkLimiters {
     tree_state: WorkLimit,
     unary_block: WorkLimit,
     send_transaction: WorkLimit,
+    recovery: WorkLimit,
 }
 
 impl WorkLimiters {
@@ -514,6 +543,7 @@ impl WorkLimiters {
             tree_state: WorkLimit::new(WorkClass::TreeState, limits.tree_state),
             unary_block: WorkLimit::new(WorkClass::UnaryBlock, limits.unary_block),
             send_transaction: WorkLimit::new(WorkClass::SendTransaction, limits.send_transaction),
+            recovery: WorkLimit::new(WorkClass::Recovery, limits.recovery),
         }
     }
 
@@ -527,6 +557,7 @@ impl WorkLimiters {
             WorkClass::TreeState => &self.tree_state,
             WorkClass::UnaryBlock => &self.unary_block,
             WorkClass::SendTransaction => &self.send_transaction,
+            WorkClass::Recovery => &self.recovery,
         }
     }
 
@@ -552,7 +583,7 @@ mod tests {
     use super::*;
     use crate::test_utils::EphemeralService;
 
-    const ALL_CLASSES: [WorkClass; 7] = [
+    const ALL_CLASSES: [WorkClass; 8] = [
         WorkClass::Ranges,
         WorkClass::Mempool,
         WorkClass::MempoolStream,
@@ -560,6 +591,7 @@ mod tests {
         WorkClass::TreeState,
         WorkClass::UnaryBlock,
         WorkClass::SendTransaction,
+        WorkClass::Recovery,
     ];
 
     #[tokio::test]
@@ -688,7 +720,8 @@ mod tests {
             .with_address(NonZeroUsize::new(1))
             .with_tree_state(NonZeroUsize::new(1))
             .with_unary_block(NonZeroUsize::new(2))
-            .with_send_transaction(None);
+            .with_send_transaction(None)
+            .with_recovery(NonZeroUsize::new(1));
         let ctx = EphemeralService::empty().await;
         let service = ctx.service.with_work_limits(limits);
         let clone = service.clone();
@@ -701,6 +734,7 @@ mod tests {
         let _tree_held = service.work_limit(WorkClass::TreeState).admit().await.unwrap();
         let _block_a = service.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
         let _block_b = clone.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
+        let _recovery_held = service.work_limit(WorkClass::Recovery).admit().await.unwrap();
         assert!(
             !service.work_limit(WorkClass::SendTransaction).admit().await.unwrap().is_limited()
         );
@@ -716,6 +750,10 @@ mod tests {
         let error = clone.work_limit(WorkClass::TreeState).admit().await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert!(error.message().contains("tree-state"), "{}", error.message());
+
+        let error = clone.work_limit(WorkClass::Recovery).admit().await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(error.message().contains("recovery"), "{}", error.message());
     }
 
     #[test]

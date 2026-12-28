@@ -30,13 +30,13 @@ pub use cache::{CacheConfig, DEFAULT_TREE_STATE_CACHE_ENTRIES, DEFAULT_TX_CACHE_
 pub use work_limit::{
     DEFAULT_MAX_CONCURRENT_ADDRESS, DEFAULT_MAX_CONCURRENT_MEMPOOL,
     DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS, DEFAULT_MAX_CONCURRENT_RANGES,
-    DEFAULT_MAX_CONCURRENT_SEND_TRANSACTION, DEFAULT_MAX_CONCURRENT_TREE_STATE,
-    DEFAULT_MAX_CONCURRENT_UNARY_BLOCK, RANGE_ADMISSION_TIMEOUT, WORK_ADMISSION_TIMEOUT,
-    WorkLimits,
+    DEFAULT_MAX_CONCURRENT_RECOVERY, DEFAULT_MAX_CONCURRENT_SEND_TRANSACTION,
+    DEFAULT_MAX_CONCURRENT_TREE_STATE, DEFAULT_MAX_CONCURRENT_UNARY_BLOCK, RANGE_ADMISSION_TIMEOUT,
+    WORK_ADMISSION_TIMEOUT, WorkLimits,
 };
 
 use self::{
-    cache::{BlockCheck, TransactionCache, TreeStateCache},
+    cache::{BlockCheck, RecoveryCache, TransactionCache, TreeStateCache},
     mempool::MempoolCache,
     tree::SubtreeRootCache,
     work_limit::{WorkClass, WorkLimit, WorkLimiters, WorkPermit},
@@ -59,11 +59,13 @@ pub struct CompactService {
     index: Arc<Index>,
     snapshots: Arc<watch::Receiver<ServingSnapshot>>,
     chain_name: Arc<str>,
+    recovery_network: Arc<str>,
     backend: Arc<dyn StateBackend>,
     node_version: Arc<NodeVersion>,
     work_limits: WorkLimiters,
     tx_cache: Arc<TransactionCache>,
     tree_state_cache: Arc<TreeStateCache>,
+    recovery_cache: Arc<RecoveryCache>,
     subtree_roots: Arc<SubtreeRootCache>,
     mempool: Arc<MempoolCache>,
     ping_enabled: bool,
@@ -90,6 +92,11 @@ impl CompactService {
         backend: impl StateBackend,
     ) -> Self {
         let chain_name = chain_name.into();
+        let recovery_network: Arc<str> = index
+            .identity()
+            .map(|identity| identity.network)
+            .unwrap_or_else(|_| backend.network().to_string())
+            .into();
         let backend: Arc<dyn StateBackend> = Arc::new(backend);
         let snapshots = Arc::new(snapshots);
         let mempool = Arc::new(MempoolCache::new(Arc::clone(&backend), Arc::clone(&snapshots)));
@@ -98,11 +105,13 @@ impl CompactService {
             index,
             snapshots,
             chain_name,
+            recovery_network,
             backend,
             node_version: Arc::default(),
             work_limits: WorkLimiters::default(),
             tx_cache: Arc::new(TransactionCache::new(caches.tx_cache_bytes)),
             tree_state_cache: Arc::new(TreeStateCache::new(caches.tree_state_entries)),
+            recovery_cache: Arc::new(RecoveryCache::from_config(caches)),
             subtree_roots: Arc::default(),
             mempool,
             ping_enabled: false,
@@ -115,6 +124,7 @@ impl CompactService {
     pub fn with_cache_config(mut self, config: CacheConfig) -> Self {
         self.tx_cache = Arc::new(TransactionCache::new(config.tx_cache_bytes));
         self.tree_state_cache = Arc::new(TreeStateCache::new(config.tree_state_entries));
+        self.recovery_cache = Arc::new(RecoveryCache::from_config(config));
         self
     }
 
@@ -335,8 +345,8 @@ impl CompactService {
 }
 
 /// The block that a `BlockId` request names: by height if the hash is empty, else by hash.
-#[derive(Clone, Copy, Debug)]
-enum BlockKey {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum BlockKey {
     Height(u32),
     Hash(block::Hash),
 }

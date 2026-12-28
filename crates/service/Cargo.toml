@@ -25,7 +25,6 @@ tokio-stream = "0.1"
 tonic = "0.14.6"
 tracing = "0.1"
 zakura-chain.workspace = true
-zakura-rpc.workspace = true
 ztreamer-backend = { path = "../backend", version = "0.4.5" }
 ztreamer-chain = { path = "../chain", version = "0.4.5" }
 ztreamer-index = { path = "../index", version = "0.4.5" }
@@ -43,6 +42,7 @@ serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "test-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
+zakura-rpc.workspace = true
 zakura-test.workspace = true
 ztreamer-chain = { path = "../chain", features = ["test-utils"] }
 ztreamer-index = { path = "../index", features = ["test-utils"] }

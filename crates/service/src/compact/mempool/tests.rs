@@ -667,3 +667,37 @@ async fn mempool_tx_enforces_shared_work_admission() {
     let first_items: Vec<_> = unconsumed.map(Result::unwrap).collect().await;
     assert_eq!(first_items.len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn send_transaction_enforces_work_admission() {
+    let backend = CountingMempool::new(vec![]);
+    let (base, _snapshots, _dir) = counting_service(backend);
+    let service =
+        base.with_work_limits(WorkLimits::default().with_send_transaction(NonZeroUsize::new(1)));
+    let held = service.work_limit(WorkClass::SendTransaction).admit().await.unwrap();
+
+    // Input validation still rejects empty and oversized payloads without waiting for a slot.
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        service.send_transaction(raw(vec![])).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        service
+            .send_transaction(raw(vec![0; MAX_RAW_TRANSACTION_BYTES + 1]))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    // Valid-sized payloads wait for SendTransaction admission and fail with UNAVAILABLE.
+    let error = service.send_transaction(raw(vec![1, 2, 3])).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert!(error.message().contains("send-transaction"), "{}", error.message());
+
+    drop(held);
+    let response = service.send_transaction(raw(vec![1, 2, 3])).await.unwrap();
+    assert_eq!(response.error_code, ztreamer_backend::RPC_DESERIALIZATION_ERROR);
+}

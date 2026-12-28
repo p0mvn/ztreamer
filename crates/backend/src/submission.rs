@@ -2,6 +2,10 @@
 
 use zakura_chain::transaction;
 
+/// Legacy `zcashd` JSON-RPC error code (`RPC_DESERIALIZATION_ERROR`) for a transaction payload
+/// that fails consensus deserialization.
+pub const RPC_DESERIALIZATION_ERROR: i32 = -22;
+
 /// The node's answer to [`StateBackend::submit_transaction`](crate::StateBackend).
 ///
 /// A node that refuses the transaction answers, so a refusal is a [`Submission`] and not a

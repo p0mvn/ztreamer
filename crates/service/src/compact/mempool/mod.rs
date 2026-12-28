@@ -26,10 +26,13 @@ pub(crate) const MAX_RAW_TRANSACTION_BYTES: usize = 2_000_000;
 impl CompactService {
     /// Submits a raw transaction to the node, as `lightwalletd` does.
     ///
-    /// Empty data and data over [`MAX_RAW_TRANSACTION_BYTES`] fail with `INVALID_ARGUMENT`. A
-    /// node that refuses the transaction gives a `SendResponse` with its code and message. Bytes
-    /// that are not a transaction give the answer of Zakura's `sendrawtransaction` for them:
-    /// code -22 and the parse error. An accepted transaction gives code 0 and its txid.
+    /// Empty data and data over [`MAX_RAW_TRANSACTION_BYTES`] fail with `INVALID_ARGUMENT` before
+    /// acquiring a [`WorkClass::SendTransaction`] slot. Accepted requests acquire a slot and
+    /// forward the raw bytes to [`ztreamer_backend::StateBackend::submit_raw_transaction`]: an accepted transaction
+    /// returns code 0 and its txid, a remote node rejection returns the node's
+    /// `sendrawtransaction` code and message, and the default embedded deserialization error
+    /// returns [`RPC_DESERIALIZATION_ERROR`](ztreamer_backend::RPC_DESERIALIZATION_ERROR) and the
+    /// parse error.
     pub(crate) async fn send_transaction(
         &self,
         request: proto::RawTransaction,
@@ -43,6 +46,7 @@ impl CompactService {
                 request.data.len()
             )));
         }
+        let _permit = self.work_limit(WorkClass::SendTransaction).admit().await?;
         Ok(send_response(self.backend.submit_raw_transaction(&request.data).await?))
     }
 

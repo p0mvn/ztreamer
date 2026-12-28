@@ -38,5 +38,5 @@ pub mod proto;
 pub mod replicate;
 
 /// Recovery service for wallet queries over the local index.
-#[allow(missing_docs, clippy::missing_const_for_fn)]
+#[allow(missing_docs, clippy::missing_const_for_fn)] // Generated code.
 pub mod recovery;

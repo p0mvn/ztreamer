@@ -145,13 +145,21 @@ pub trait StateBackend: Send + Sync + 'static {
         transaction: Transaction,
     ) -> Result<Submission, BackendError>;
 
-    /// Submit the exact bytes from a wallet. Remote backends can pass through
-    /// transaction formats that only the connected node understands.
+    /// Submits raw consensus-serialized transaction bytes from a wallet.
+    ///
+    /// The default implementation deserializes `bytes` locally and delegates to
+    /// [`Self::submit_transaction`], returning [`Submission::Rejected`] with
+    /// [`RPC_DESERIALIZATION_ERROR`](crate::RPC_DESERIALIZATION_ERROR) if deserialization fails.
+    /// Remote backends should override this method to forward the raw bytes directly to
+    /// `sendrawtransaction` so transaction formats understood only by the connected node still
+    /// succeed.
     async fn submit_raw_transaction(&self, bytes: &[u8]) -> Result<Submission, BackendError> {
         match Transaction::zcash_deserialize(bytes) {
             Ok(transaction) => self.submit_transaction(transaction).await,
-            // The legacy sendrawtransaction deserialization error.
-            Err(error) => Ok(Submission::Rejected(crate::Rejection::new(-22, error.to_string()))),
+            Err(error) => Ok(Submission::Rejected(crate::Rejection::new(
+                crate::RPC_DESERIALIZATION_ERROR,
+                error.to_string(),
+            ))),
         }
     }
 

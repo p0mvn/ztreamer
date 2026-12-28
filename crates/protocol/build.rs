@@ -32,8 +32,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .file_descriptor_set_path(out_dir.join("replicate_descriptor.bin"))
         .bytes(".ztreamer.replicate.RangeChunk.data")
         .compile_protos(&["proto/ztreamer/replicate.proto"], &["proto"])?;
+    // Section chunks share the cached snapshot buffer instead of copying it.
     tonic_prost_build::configure()
         .file_descriptor_set_path(out_dir.join("recovery_descriptor.bin"))
+        .bytes(".ztreamer.recovery.SectionChunk.data")
         .compile_protos(&["proto/ztreamer/recovery.proto"], &["proto"])?;
     Ok(())
 }
