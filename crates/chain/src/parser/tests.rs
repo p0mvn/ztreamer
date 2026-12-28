@@ -1374,3 +1374,48 @@ fn pq_shielded_tracks_spends_without_inventing_outputs() {
         assert!(parse_transaction(old, hash, 0).is_err());
     }
 }
+
+// Keep the fixture's JoinSplits intact. Change the fee by the net amount
+// entering from (or paid to) a transparent coin. Proof bytes are fixtures.
+fn with_coin(bytes: &[u8], delta: i64) -> Vec<u8> {
+    use zcash_primitives::transaction::v7::{BundleData, BundleId, Envelope, ValuePoolDelta};
+    let (header, mut deltas, mut effects, mut auth) = Envelope::read(bytes).unwrap().into_parts();
+    let fee = deltas.iter_mut().find(|entry| entry.bundle == BundleId::FEE).unwrap();
+    fee.value = (fee.value.get() - delta).try_into().unwrap();
+    let bundle = BundleId::TRANSPARENT;
+    deltas.insert(0, ValuePoolDelta { bundle, value: delta.try_into().unwrap() });
+    let mut data = vec![0, 0]; // No legacy inputs or outputs.
+    if delta > 0 {
+        data.push(1);
+        data.extend([7; 32]);
+        data.extend(1u32.to_le_bytes());
+        data.extend(u32::MAX.to_le_bytes());
+        data.push(0);
+        data.extend(0u32.to_le_bytes());
+        auth.insert(0, BundleData { bundle, data: vec![1, 0, 1, 42] });
+    } else {
+        data.extend([0, 1]);
+        data.extend((-delta).to_le_bytes());
+        data.extend([0, 1]);
+        data.extend([9; 32]);
+    }
+    effects.insert(0, BundleData { bundle, data });
+    let mut wire = Vec::new();
+    Envelope::new(header, deltas, effects, auth).unwrap().write(&mut wire).unwrap();
+    wire
+}
+
+#[test]
+fn pq_shielded_coins_change_fees_without_changing_compact_notes() {
+    let hash = zakura_chain::transaction::Hash([1; 32]);
+    let [_, _, switch, payment] = PQ_SHIELDED;
+    let original = parse_transaction(payment, hash, 0).unwrap();
+    for delta in [400, -400] {
+        let wire = with_coin(payment, delta);
+        let tx = parse_transaction(&wire, hash, 0).unwrap();
+        assert_eq!(tx.ironwood_actions, original.ironwood_actions);
+        assert_eq!(tx.ironwood_spend_nullifiers, original.ironwood_spend_nullifiers);
+        assert_eq!(i64::from(tx.fee), i64::from(original.fee) + delta);
+        assert!(parse_transaction(&with_coin(switch, delta), hash, 0).is_err());
+    }
+}

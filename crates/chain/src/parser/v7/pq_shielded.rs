@@ -42,7 +42,8 @@ pub(crate) fn parse(
             }
             ironwood
         }
-        Operation::Payment { ironwood } => ironwood,
+        // Common decodes the transparent coins. Only encrypted outputs add tree leaves.
+        Operation::Payment { ironwood, .. } => ironwood,
     };
     // The pairing starts over for each JoinSplit. The remaining inputs spend
     // notes without creating any new leaves in the commitment tree.
