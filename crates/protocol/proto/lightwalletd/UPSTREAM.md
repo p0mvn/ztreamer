@@ -16,9 +16,13 @@ Local deviations:
 - `compact_formats.proto`: `CompactOrchardAction` has one ztreamer field,
   `ephemeralKeyShifted = 5`. Only builds with the `epk-shift` feature fill it, and other
   builds leave it empty, so their encoded bytes match upstream.
+- `CompactTx.orchardSpendNullifiers = 12` contains the source nullifiers of Orchard
+  withdrawals. Clients tracking Orchard spends must read this field alongside action
+  nullifiers. It adds no commitments. Older clients skip this field. Reindex any
+  experimental withdrawal blocks stored before this field was added.
 - `service.proto`: none.
 
-The diff below reports this local addition on `compact_formats.proto`. Remove it from the
+The diff below reports these local additions on `compact_formats.proto`. Remove them from the
 diff output before you compare the remainder with upstream; `service.proto` should produce
 an empty diff.
 

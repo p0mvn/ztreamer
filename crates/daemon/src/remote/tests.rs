@@ -240,6 +240,17 @@ fn public_testnet_heights_keep_the_default_testnet() {
 }
 
 #[test]
+fn regtest_follows_the_remote_nu9_height() {
+    let info = node_info(
+        "regtest",
+        json!({
+            "3d9f4c21": { "name": "NU9", "activationheight": 120, "status": "active" },
+        }),
+    );
+    assert_eq!(node_heights(&info).nu9, Some(120));
+}
+
+#[test]
 fn a_testnet_fork_follows_the_activation_heights_of_the_node() {
     let public = Network::new_default_testnet();
     let nu7 = NetworkUpgrade::Nu7.activation_height(&public).unwrap();

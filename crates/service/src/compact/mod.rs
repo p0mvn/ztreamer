@@ -22,6 +22,7 @@ mod address;
 mod blocks;
 mod cache;
 mod mempool;
+mod recovery;
 mod tree;
 pub(crate) mod work_limit;
 

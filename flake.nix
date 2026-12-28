@@ -21,6 +21,9 @@
           version = "0.4.5";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          cargoLock.outputHashes = {
+            "zakura-1.11.0" = "sha256-z4W9yIsBjVkMgzFMg/Z7lDW0A3CENM3zypDn/JY6oys=";
+          };
           nativeBuildInputs = with pkgs; [
             protobuf
             pkg-config

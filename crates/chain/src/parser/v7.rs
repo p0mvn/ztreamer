@@ -3,7 +3,7 @@
 //! A v7 transaction carries three length-framed maps keyed by `(bundleType, bundleVariant)`:
 //! `mValuePoolDeltas`, `mEffectBundles`, and `mAuthBundles`. This parser checks ZIP 248's
 //! structural map rules, extracts the shielded wallet-scanning fields from the Sapling `(2, 0)`,
-//! Orchard `(3, 0)`, and Ironwood `(4, 0)` effecting bundles, and extracts the explicit fee delta
+//! Orchard `(3, 0)`, Ironwood `(4, 0)`, and NU9 recovery (variant 1) bundles, and extracts the explicit fee delta
 //! from the fee bundle `(5, 0)` for non-coinbase transactions.
 //!
 //! Unknown variants of those three shielded pools or the fee bundle fail closed so a future
@@ -33,6 +33,7 @@ const BUNDLE_TYPE_ORCHARD: u32 = 3;
 const BUNDLE_TYPE_IRONWOOD: u32 = 4;
 const BUNDLE_TYPE_FEE: u32 = 5;
 const BUNDLE_VARIANT_0: u32 = 0;
+const RECOVERY_VARIANT: u32 = 1;
 
 /// Minimum encoded bytes per `mValuePoolDeltas` entry: type (1) + variant (1) + i64 delta (8).
 const MIN_DELTA_ENTRY_BYTES: usize = 10;
@@ -65,7 +66,9 @@ pub(crate) fn parse_v7_bundles(
     let is_coinbase = effects.binary_search_by_key(&BUNDLE_TYPE_COINBASE, |e| e.bundle.0).is_ok();
     compact.fee = fee_delta.map_or(0, |delta| v7_compact_fee(delta, is_coinbase));
 
-    if let Some(output) = effects.iter().find(|e| e.bundle == (BUNDLE_TYPE_IRONWOOD, 3)) {
+    if let Some(output) =
+        effects.iter().find(|e| e.bundle == (BUNDLE_TYPE_IRONWOOD, RECOVERY_VARIANT))
+    {
         let invalid = || TransactionParseError::InvalidV7Bundle {
             offset: output.offset,
             reason: "expected one Ironwood payment or a transfer from one closed pool",
@@ -76,8 +79,10 @@ pub(crate) fn parse_v7_bundles(
         match effects.as_slice() {
             [_] => {}
             [source, _]
-                if matches!(source.bundle, (BUNDLE_TYPE_SAPLING | BUNDLE_TYPE_ORCHARD, 3))
-                    && source.payload.len() == 96
+                if matches!(
+                    source.bundle,
+                    (BUNDLE_TYPE_SAPLING | BUNDLE_TYPE_ORCHARD, RECOVERY_VARIANT)
+                ) && source.payload.len() == 96
                     && output.payload.first() == Some(&2) =>
             {
                 let [_, a, b] = source.payload.as_chunks::<32>().0 else { return Err(invalid()) };
@@ -88,6 +93,8 @@ pub(crate) fn parse_v7_bundles(
                 // Actions would append two nonexistent commitments to the frozen tree.
                 if source.bundle.0 == BUNDLE_TYPE_SAPLING {
                     compact.sapling_spends.extend([*a, *b]);
+                } else {
+                    compact.orchard_spend_nullifiers.extend([*a, *b]);
                 }
             }
             _ => return Err(invalid()),
@@ -312,7 +319,7 @@ fn parse_recovery(
         let commitment = reader.array()?;
         let ephemeral_key = reader.array()?;
         let ciphertext = reader.array()?;
-        reader.skip(580 - COMPACT_CIPHERTEXT_BYTES + 80 + 1600)?;
+        reader.skip(580 - COMPACT_CIPHERTEXT_BYTES + 80)?;
         actions.push(CompactShieldedAction {
             nullifier,
             commitment,
@@ -321,6 +328,8 @@ fn parse_recovery(
             ciphertext,
         });
     }
+    // Each pair has a payload, but all pair records come first.
+    reader.skip(usize::from(count) * 1_600)?;
     reader.finish()?;
     Ok(actions)
 }
@@ -329,28 +338,35 @@ fn parse_recovery(
 mod tests {
     use super::*;
     use crate::parser::parse_transaction;
+    use zcash_primitives::transaction::v7::Envelope;
+
     #[test]
     fn compact_recovery_preserves_pair_order() {
-        let hash = zakura_chain::transaction::Hash([0; 32]);
-        for (count, wire) in
-            [(2, &include_bytes!("recovery-2.bin")[..]), (5, &include_bytes!("recovery-5.bin")[..])]
-        {
-            let tx = parse_transaction(wire, hash, 1).unwrap();
-            assert_eq!(tx.ironwood_actions.len(), count);
-            assert_eq!(tx.fee, 800);
-            for (i, action) in tx.ironwood_actions.iter().enumerate() {
-                let base = u8::try_from(i * 10).unwrap();
-                assert_eq!(action.nullifier, [base + 1; 32]);
-                assert_eq!(action.commitment, [base + 2; 32]);
-                assert_eq!(action.ephemeral_key, [base + 3; 32]);
-                assert_eq!(action.ephemeral_key_shifted, shifted_ephemeral_key(&[base + 3; 32]));
-                assert_eq!(action.ciphertext, [base + 4; COMPACT_CIPHERTEXT_BYTES]);
+        // Signed two- and five-pair fixtures from Zakura's V7 JoinSplit tests.
+        for (fee, wire) in [
+            (64_000, &include_bytes!("recovery-2.bin")[..]),
+            (80_000, &include_bytes!("recovery-5.bin")[..]),
+        ] {
+            let id = super::super::txid::txid_from_slice(wire).unwrap();
+            let envelope = Envelope::read(wire).unwrap();
+            let pairs = envelope.recovery_bundles().unwrap().unwrap().joinsplit();
+            assert_eq!(&id.0, envelope.txid(|_| None).unwrap().as_ref());
+            let tx = parse_transaction(wire, id, 1).unwrap();
+            assert_eq!(tx.ironwood_actions.len(), pairs.pairs().count());
+            assert_eq!(tx.fee, fee);
+            for (action, pair) in tx.ironwood_actions.iter().zip(pairs.pairs()) {
+                assert_eq!(action.nullifier, pair.nullifier);
+                assert_eq!(action.commitment, pair.cmx);
+                assert_eq!(action.ephemeral_key, pair.epk);
+                assert_eq!(action.ephemeral_key_shifted, shifted_ephemeral_key(&pair.epk));
+                assert_eq!(action.ciphertext, pair.enc_ciphertext[..COMPACT_CIPHERTEXT_BYTES]);
             }
-            for index in [18, 39, 43, wire.len() - 5] {
+            for index in [18, 39, 43] {
                 let mut changed = wire.to_vec();
-                changed[index] ^= 3;
-                assert!(parse_transaction(&changed, hash, 1).is_err());
+                changed[index] = 3;
+                assert!(parse_transaction(&changed, id, 1).is_err());
             }
+            assert!(parse_transaction(&wire[..wire.len() - 1], id, 1).is_err());
         }
     }
 }

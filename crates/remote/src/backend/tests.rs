@@ -567,6 +567,11 @@ async fn submit_passes_on_the_answer_of_the_node() {
     );
 
     let mock = mainnet(1, |_, _| Reply::Error { code: RpcCode(-25), message: "bad-txns" }).await;
+    // A remote node can support a newer transaction version than the indexer.
+    let raw = [7, 0, 0, 128, 1, 2, 3, 4];
+    let answer = backend(&mock).await.submit_raw_transaction(&raw).await.unwrap();
+    assert_eq!(last_params(&mock), json!([hex::encode(raw)]));
+    assert_eq!(answer, Submission::Rejected(Rejection::new(-25, "bad-txns")));
     let submission = backend(&mock).await.submit_transaction((*coinbase).clone()).await.unwrap();
     assert_eq!(submission, Submission::Rejected(Rejection::new(-25, "bad-txns")));
     // A node in warm-up says nothing about the transaction.

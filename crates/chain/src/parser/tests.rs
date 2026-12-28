@@ -633,6 +633,7 @@ fn reference(transaction: &Transaction, index: u64) -> CompactTransaction {
         index,
         txid: transaction.hash(),
         fee,
+        orchard_spend_nullifiers: Vec::new(),
         sapling_spends,
         sapling_outputs,
         orchard_actions: transaction.orchard_actions().map(action).collect(),
@@ -682,6 +683,13 @@ fn single_pass_raw_and_zakura_parsers_match_reference_across_versions() {
         ),
     ];
     blocks.push(("synthetic-v7-coinbase-sapling", v7_block.zcash_serialize_to_vec().unwrap()));
+
+    // Embedded nodes retain recovery outputs in a separate envelope.
+    for wire in [&include_bytes!("recovery-2.bin")[..], &include_bytes!("recovery-5.bin")[..]] {
+        let recovery = Transaction::zcash_deserialize(wire).unwrap();
+        v7_block.transactions.push(std::sync::Arc::new(recovery));
+    }
+    blocks.push(("v7-recovery", v7_block.zcash_serialize_to_vec().unwrap()));
 
     for (name, encoded) in blocks {
         let decoded = Block::zcash_deserialize(encoded.as_slice()).unwrap();
@@ -1327,14 +1335,19 @@ fn recovery_adds_only_ironwood_outputs() {
     output[0] = 2;
     let mut input = [1; 96];
     input[64..].fill(2);
-    for source in [(2, 3), (3, 3)] {
-        let effects = [(source, input.as_slice()), ((4, 3), output.as_slice())];
-        let auth = [(source, &[1][..]), ((4, 3), &[2][..])];
+    for source in [(2, 1), (3, 1)] {
+        let effects = [(source, input.as_slice()), ((4, 1), output.as_slice())];
+        let auth = [(source, &[1][..]), ((4, 1), &[2][..])];
         let bytes = encode_v7_tx(&[], &effects, &auth);
         let tx = parse_transaction(&bytes, hash, 0).unwrap();
         assert_eq!(tx.ironwood_actions.len(), 2);
         assert!(tx.sapling_outputs.is_empty() && tx.orchard_actions.is_empty());
         assert_eq!(tx.sapling_spends.len(), if source.0 == 2 { 2 } else { 0 });
+        if source.0 == 3 {
+            assert_eq!(tx.orchard_spend_nullifiers, [[1; 32], [2; 32]]);
+        } else {
+            assert!(tx.orchard_spend_nullifiers.is_empty());
+        }
         assert!(parse_transaction(&encode_v7_tx(&[], &effects, &auth[1..]), hash, 0).is_err());
     }
 }

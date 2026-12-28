@@ -682,6 +682,7 @@ async fn projected_encoded_range_streams_dense_to_sparse_and_single_block_tail()
         index: 1,
         txid: zakura_chain::transaction::Hash([0xaa; 32]),
         fee: 10_000,
+        orchard_spend_nullifiers: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: vec![action; 60],
@@ -1476,6 +1477,7 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                     index: 1,
                     txid: transaction::Hash([height as u8; 32]),
                     fee: 1_000,
+                    orchard_spend_nullifiers: Vec::new(),
                     sapling_spends: vec![[height as u8; 32]],
                     sapling_outputs: vec![CompactSaplingOutput {
                         cmu: [height as u8; 32],
@@ -1490,6 +1492,7 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                         index: 1,
                         txid: transaction::Hash([height as u8; 32]),
                         fee: 1_000,
+                        orchard_spend_nullifiers: Vec::new(),
                         sapling_spends: vec![[height as u8; 32]],
                         sapling_outputs: Vec::new(),
                         orchard_actions: vec![make_action(height as u8 + 20)],
@@ -1499,6 +1502,7 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                         index: 2,
                         txid: transaction::Hash([height as u8 + 50; 32]),
                         fee: 2_000,
+                        orchard_spend_nullifiers: Vec::new(),
                         sapling_spends: Vec::new(),
                         sapling_outputs: Vec::new(),
                         orchard_actions: Vec::new(),
@@ -1616,6 +1620,7 @@ async fn encoded_range_frames_bounds_per_poll_buffering_on_dense_blocks() {
         index: 1,
         txid: zakura_chain::transaction::Hash([height as u8; 32]),
         fee: 10_000,
+        orchard_spend_nullifiers: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: (0..320)
             .map(|i| CompactSaplingOutput {

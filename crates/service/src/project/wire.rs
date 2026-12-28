@@ -17,6 +17,7 @@ const TX_SPENDS: u64 = 4;
 const TX_OUTPUTS: u64 = 5;
 const TX_ACTIONS: u64 = 6;
 const TX_IRONWOOD_ACTIONS: u64 = 9;
+const TX_ORCHARD_SPEND_NULLIFIERS: u64 = 12;
 const ACTION_NULLIFIER: u64 = 1;
 const EMPTY_CHAIN_METADATA: [u8; 2] = [((BLOCK_CHAIN_METADATA as u8) << 3) | 2, 0];
 
@@ -139,7 +140,7 @@ impl WireProjector {
             let keep = match field.number {
                 TX_SPENDS => self.pools.sapling,
                 TX_OUTPUTS => self.pools.sapling && !self.nullifiers,
-                TX_ACTIONS => self.pools.orchard,
+                TX_ACTIONS | TX_ORCHARD_SPEND_NULLIFIERS => self.pools.orchard,
                 TX_IRONWOOD_ACTIONS => self.pools.ironwood,
                 _ => {
                     if modified {
@@ -158,7 +159,7 @@ impl WireProjector {
                 continue;
             }
             kept_shielded = true;
-            if !self.nullifiers || field.number == TX_SPENDS {
+            if !self.nullifiers || matches!(field.number, TX_SPENDS | TX_ORCHARD_SPEND_NULLIFIERS) {
                 if modified {
                     self.tx_buf.extend_from_slice(field.bytes);
                 }

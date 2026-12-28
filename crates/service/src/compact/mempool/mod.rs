@@ -9,8 +9,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tracing::Instrument as _;
-use zakura_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
-use zakura_rpc::server::error::LegacyCode;
 use ztreamer_backend::{Rejection, Submission};
 use ztreamer_protocol::proto;
 
@@ -45,16 +43,7 @@ impl CompactService {
                 request.data.len()
             )));
         }
-        // Zakura answers `sendrawtransaction` for bytes that do not parse with this code and
-        // the parse error, and `lightwalletd` passes that on.
-        let submission = match Transaction::zcash_deserialize(request.data.as_slice()) {
-            Ok(transaction) => self.backend.submit_transaction(transaction).await?,
-            Err(error) => Submission::Rejected(Rejection::new(
-                LegacyCode::Deserialization.into(),
-                error.to_string(),
-            )),
-        };
-        Ok(send_response(submission))
+        Ok(send_response(self.backend.submit_raw_transaction(&request.data).await?))
     }
 
     pub(crate) async fn mempool_stream(&self) -> Result<RpcStream<proto::RawTransaction>, Status> {

@@ -109,6 +109,18 @@ ztreamerd --zakura-config zakura.toml \
 
 Restart ztreamerd after a certificate change. The Prometheus listener has no TLS. Keep it private, or put it behind a reverse proxy.
 
+### Wallet recovery
+
+The [Recovery service](crates/protocol/proto/ztreamer/recovery.proto) shares the wallet gRPC
+listener. With tree construction enabled the daemon builds recovery checkpoints from its
+compact records in the background. `GetRecoveryTreeState` selects a canonical height or hash.
+`GetRecoverySectionRoots` takes a block hash at least 100 blocks behind the visible tip and
+streams the wallet section file. Hashes use internal byte order.
+
+An unavailable index returns a retryable error. Neither method forwards queries to the node.
+A computed root describes the indexed block. Wallets must separately decide whether they trust
+the endpoint and whether the root is eligible for spending.
+
 ## Logs and traces
 
 | Flag | Environment | Default | Effect |

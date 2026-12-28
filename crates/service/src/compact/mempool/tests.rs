@@ -116,7 +116,7 @@ async fn send_refuses_empty_and_oversized_data() {
 
 #[tokio::test]
 async fn send_answers_undecodable_bytes_like_zakura() {
-    let (service, _snapshots, _mock, _dir) = remote_service().await;
+    let (service, _snapshots, _dir) = counting_service(CountingMempool::new(Vec::new()));
     let response = service.send_transaction(raw(vec![0xde, 0xad, 0xbe, 0xef])).await.unwrap();
     assert_eq!(response.error_code, -22);
     let expected = Transaction::zcash_deserialize(&[0xde, 0xad, 0xbe, 0xef][..]).unwrap_err();

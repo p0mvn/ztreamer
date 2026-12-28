@@ -252,6 +252,7 @@ mod tests {
             index: 1,
             txid: transaction::Hash([7; 32]),
             fee: 0,
+            orchard_spend_nullifiers: Vec::new(),
             sapling_spends: Vec::new(),
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [1; 32],
@@ -346,6 +347,7 @@ mod tests {
                 index: 1,
                 txid: transaction::Hash([height as u8; 32]),
                 fee: 0,
+                orchard_spend_nullifiers: Vec::new(),
                 sapling_spends: vec![[2; 32]],
                 sapling_outputs: Vec::new(),
                 orchard_actions: Vec::new(),

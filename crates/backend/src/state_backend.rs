@@ -13,7 +13,7 @@ use zakura_chain::{
     block, ironwood, orchard,
     parameters::Network,
     sapling,
-    serialization::ZcashSerialize as _,
+    serialization::{ZcashDeserialize as _, ZcashSerialize as _},
     subtree::{NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
     transaction::{self, Transaction, UnminedTx},
 };
@@ -144,6 +144,16 @@ pub trait StateBackend: Send + Sync + 'static {
         &self,
         transaction: Transaction,
     ) -> Result<Submission, BackendError>;
+
+    /// Submit the exact bytes from a wallet. Remote backends can pass through
+    /// transaction formats that only the connected node understands.
+    async fn submit_raw_transaction(&self, bytes: &[u8]) -> Result<Submission, BackendError> {
+        match Transaction::zcash_deserialize(bytes) {
+            Ok(transaction) => self.submit_transaction(transaction).await,
+            // The legacy sendrawtransaction deserialization error.
+            Err(error) => Ok(Submission::Rejected(crate::Rejection::new(-22, error.to_string()))),
+        }
+    }
 
     /// The fee per logical action that the node recommends for a transaction to be mined in the
     /// next block. Fails with [`BackendError::Unimplemented`] on a node that has no fee

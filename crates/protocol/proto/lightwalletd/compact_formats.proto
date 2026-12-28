@@ -114,6 +114,11 @@ message CompactTx {
     // Present only when the request selects `PoolType.PQ_TRANSPARENT`, and in
     // the result of `GetBlock`.
     repeated CompactPqTxOut pqVout = 11;
+
+    // Ztreamer extension. Each entry is a 32-byte Orchard withdrawal nullifier
+    // in transaction order. Mark matching notes spent without appending a leaf.
+    // Ordinary Orchard spends appear only in actions.
+    repeated bytes orchardSpendNullifiers = 12;
 }
 
 // A compact representation of a transparent transaction input.

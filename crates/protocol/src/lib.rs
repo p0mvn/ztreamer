@@ -11,7 +11,9 @@ mod encoded_range;
 pub mod p2p;
 mod rpc_stream;
 
-pub use descriptor::{LIGHTWALLET_FILE_DESCRIPTOR_SET, REPLICATE_FILE_DESCRIPTOR_SET};
+pub use descriptor::{
+    LIGHTWALLET_FILE_DESCRIPTOR_SET, RECOVERY_FILE_DESCRIPTOR_SET, REPLICATE_FILE_DESCRIPTOR_SET,
+};
 pub use encoded::EncodedCompactBlock;
 pub use encoded_range::{
     EncodedBlockBatcher, EncodedBlockFrame, EncodedBlockFrameStream, EncodedBlockRangeFrames,
@@ -34,3 +36,7 @@ pub mod proto;
 /// Generated Replicator service types: a ztreamer serves its sealed ranges to a replica.
 #[allow(missing_docs, clippy::missing_const_for_fn)] // Generated code.
 pub mod replicate;
+
+/// Recovery service for wallet queries over the local index.
+#[allow(missing_docs, clippy::missing_const_for_fn)]
+pub mod recovery;

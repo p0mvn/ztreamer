@@ -6,11 +6,14 @@
 use eyre::{Result, WrapErr as _};
 use tonic::transport::server::Router;
 use tonic_reflection::{pb, server::Builder};
-use ztreamer_protocol::{LIGHTWALLET_FILE_DESCRIPTOR_SET, REPLICATE_FILE_DESCRIPTOR_SET};
+use ztreamer_protocol::{
+    LIGHTWALLET_FILE_DESCRIPTOR_SET, RECOVERY_FILE_DESCRIPTOR_SET, REPLICATE_FILE_DESCRIPTOR_SET,
+};
 
 /// The encoded descriptor sets of the services of the gRPC listener: the wallet service, the
 /// Replicator, standard health, and both versions of reflection itself.
-const DESCRIPTOR_SETS: [&[u8]; 5] = [
+const DESCRIPTOR_SETS: [&[u8]; 6] = [
+    RECOVERY_FILE_DESCRIPTOR_SET,
     LIGHTWALLET_FILE_DESCRIPTOR_SET,
     REPLICATE_FILE_DESCRIPTOR_SET,
     tonic_health::pb::FILE_DESCRIPTOR_SET,

@@ -172,6 +172,7 @@ pub(crate) fn project_block(
         }
         if !pools.orchard {
             tx.actions.clear();
+            tx.orchard_spend_nullifiers.clear();
         }
         if !pools.ironwood {
             tx.ironwood_actions.clear();
@@ -191,6 +192,7 @@ pub(crate) fn project_block(
         block.vtx.retain(|tx| {
             !tx.spends.is_empty()
                 || !tx.outputs.is_empty()
+                || !tx.orchard_spend_nullifiers.is_empty()
                 || !tx.actions.is_empty()
                 || !tx.ironwood_actions.is_empty()
         });
@@ -314,6 +316,11 @@ fn convert_transaction(
     } else {
         Vec::new()
     };
+    let orchard_spend_nullifiers = if pools.orchard {
+        transaction.orchard_spend_nullifiers.iter().map(|nf| nf.to_vec()).collect()
+    } else {
+        Vec::new()
+    };
     let actions =
         if pools.orchard { convert_actions(&transaction.orchard_actions) } else { Vec::new() };
     let ironwood_actions =
@@ -321,6 +328,7 @@ fn convert_transaction(
 
     (!spends.is_empty()
         || !outputs.is_empty()
+        || !orchard_spend_nullifiers.is_empty()
         || !actions.is_empty()
         || !ironwood_actions.is_empty())
     .then(|| proto::CompactTx {
@@ -330,6 +338,7 @@ fn convert_transaction(
         spends,
         outputs,
         actions,
+        orchard_spend_nullifiers,
         ironwood_actions,
         ..Default::default()
     })

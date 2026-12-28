@@ -14,3 +14,7 @@ pub const LIGHTWALLET_FILE_DESCRIPTOR_SET: &[u8] =
 /// `ztreamer.replicate.Replicator` service.
 pub const REPLICATE_FILE_DESCRIPTOR_SET: &[u8] =
     tonic::include_file_descriptor_set!("replicate_descriptor");
+
+/// Descriptor for the recovery service on the wallet listener.
+pub const RECOVERY_FILE_DESCRIPTOR_SET: &[u8] =
+    tonic::include_file_descriptor_set!("recovery_descriptor");

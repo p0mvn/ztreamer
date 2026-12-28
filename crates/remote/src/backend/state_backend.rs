@@ -274,7 +274,11 @@ impl StateBackend for RemoteBackend {
         let bytes = transaction.zcash_serialize_to_vec().map_err(|error| {
             BackendError::Unexpected(format!("transaction does not serialize: {error}"))
         })?;
-        match self.node.send_raw_transaction(&bytes).await {
+        self.submit_raw_transaction(&bytes).await
+    }
+
+    async fn submit_raw_transaction(&self, bytes: &[u8]) -> Result<Submission, BackendError> {
+        match self.node.send_raw_transaction(bytes).await {
             Ok(sent) => Ok(Submission::Accepted(sent.hash())),
             // Warm-up and a method that the listener does not serve are node errors, not
             // transaction errors.

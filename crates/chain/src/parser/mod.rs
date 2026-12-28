@@ -370,6 +370,13 @@ pub fn parse_zakura_block(
 
     let mut transactions = BlockTransactions::new(height);
     for (index, transaction) in block.transactions().enumerate() {
+        // Recovery outputs live in the envelope, outside the ordinary action list.
+        if let Some(recovery) = transaction.recovery() {
+            let compact = parse_transaction(recovery.as_bytes(), transaction.hash(), index as u64)
+                .map_err(|source| CompactParseError::Transaction { height, index, source })?;
+            transactions.push(compact)?;
+            continue;
+        }
         let sapling_spends: Vec<_> = transaction
             .sapling_nullifiers()
             .map(|nullifier| <[u8; 32]>::from(*nullifier))
@@ -410,6 +417,7 @@ pub fn parse_zakura_block(
             index: index as u64,
             txid: transaction.hash(),
             fee,
+            orchard_spend_nullifiers: Vec::new(),
             sapling_spends,
             sapling_outputs,
             orchard_actions,
@@ -480,6 +488,7 @@ fn parse_transaction_from(
         index,
         txid,
         fee: 0,
+        orchard_spend_nullifiers: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),

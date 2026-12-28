@@ -194,6 +194,9 @@ impl Launcher {
         let router = add_reflection(
             grpc_server
                 .add_service(health_service)
+                .add_service(ztreamer_protocol::recovery::recovery_server::RecoveryServer::new(
+                    compact.clone(),
+                ))
                 .add_service(EncodedRangeServer::new(compact))
                 .add_service(ReplicatorServer::new(replicator)),
         )?;

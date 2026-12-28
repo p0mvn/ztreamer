@@ -439,6 +439,7 @@ const fn activation_height_mut(
         NetworkUpgrade::Nu6_3 => Some(&mut heights.nu6_3),
         NetworkUpgrade::Nu7 => Some(&mut heights.nu7),
         NetworkUpgrade::Nu8 => Some(&mut heights.nu8),
+        NetworkUpgrade::Nu9 => Some(&mut heights.nu9),
         _ => None,
     }
 }
