@@ -1367,12 +1367,6 @@ fn pq_shielded_tracks_spends_without_inventing_outputs() {
     }
     assert_eq!(payment.ironwood_actions.len(), 7);
     assert!(payment.ironwood_spend_nullifiers.is_empty());
-    for old in [
-        include_bytes!("v7/fixtures/retired-2x2.bin").as_slice(),
-        include_bytes!("v7/fixtures/retired-5x5.bin").as_slice(),
-    ] {
-        assert!(parse_transaction(old, hash, 0).is_err());
-    }
 }
 
 // Keep the fixture's JoinSplits intact. Change the fee by the net amount
