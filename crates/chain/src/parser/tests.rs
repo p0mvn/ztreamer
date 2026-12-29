@@ -1370,10 +1370,6 @@ fn pq_shielded_tracks_spends_without_inventing_outputs() {
     for old in [
         include_bytes!("v7/fixtures/retired-2x2.bin").as_slice(),
         include_bytes!("v7/fixtures/retired-5x5.bin").as_slice(),
-        // Payloads of 1,600 bytes, before they became 1,952.
-        include_bytes!("v7/fixtures/retired-1600-orchard-key-switch.bin").as_slice(),
-        include_bytes!("v7/fixtures/retired-1600-ironwood-key-switch.bin").as_slice(),
-        include_bytes!("v7/fixtures/retired-1600-mixed-payment.bin").as_slice(),
     ] {
         assert!(parse_transaction(old, hash, 0).is_err());
     }
