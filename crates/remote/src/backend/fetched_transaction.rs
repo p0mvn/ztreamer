@@ -1,5 +1,8 @@
 //! A verbose `getrawtransaction` answer.
 
+use std::sync::Arc;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zakura_chain::{
     block,
     transaction::{self, Transaction},
@@ -8,7 +11,7 @@ use ztreamer_backend::BackendError;
 
 use crate::methods::{RawTransactionMeta, decode_hex};
 
-use super::node_bytes::FromNodeBytes;
+use super::node_bytes::{FromNodeBytes, spawn_bounded_decode};
 
 /// A verbose `getrawtransaction` answer for one transaction id.
 pub(crate) struct FetchedTransaction {
@@ -45,9 +48,15 @@ impl FetchedTransaction {
         self.block_hash
     }
 
-    /// Decodes the transaction. Its id must be the id of the request.
-    pub(crate) async fn decode(self) -> Result<Transaction, BackendError> {
-        let transaction = Transaction::from_node_hex(self.hex).await?;
+    /// Decodes the transaction. Its id must be the id of the request. Any `fetch_permit` stays
+    /// held inside the blocking task until decoding completes.
+    pub(crate) async fn decode(
+        self,
+        slots: &Arc<Semaphore>,
+        fetch_permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<Transaction, BackendError> {
+        let transaction =
+            Transaction::from_node_hex_with_guard(self.hex, slots, fetch_permit).await?;
         if transaction.hash() != self.id {
             return Err(BackendError::Unexpected(format!(
                 "remote zakura sent transaction {} for {}",
@@ -60,7 +69,12 @@ impl FetchedTransaction {
 
     /// Verifies that the raw transaction bytes decode completely to `self.id` without trailing
     /// bytes and returns those raw bytes without re-serializing the decoded transaction.
-    pub(crate) async fn verify_raw(self) -> Result<Vec<u8>, BackendError> {
+    /// Any `fetch_permit` is moved into the blocking task so it stays held through decode.
+    pub(crate) async fn verify_raw(
+        self,
+        slots: &Arc<Semaphore>,
+        fetch_permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<Vec<u8>, BackendError> {
         const MAX_TRANSACTION_BYTES: usize = 2_000_000;
 
         if self.hex.len() > MAX_TRANSACTION_BYTES * 2 {
@@ -71,44 +85,41 @@ impl FetchedTransaction {
         }
         let hex = self.hex;
         let expected = self.id;
-        let span = tracing::Span::current();
-        tokio::task::spawn_blocking(move || {
-            span.in_scope(|| {
-                let raw = decode_hex(&hex).map_err(|error| {
-                    BackendError::Unexpected(format!(
-                        "remote zakura sent invalid transaction hex: {error}"
-                    ))
-                })?;
-                if raw.len() > MAX_TRANSACTION_BYTES {
-                    return Err(BackendError::Unexpected(format!(
-                        "remote zakura sent oversized transaction ({} bytes)",
-                        raw.len()
-                    )));
-                }
-                let mut cursor = std::io::Cursor::new(raw.as_slice());
-                let transaction =
-                    zakura_chain::serialization::ZcashDeserialize::zcash_deserialize(&mut cursor)
-                        .map_err(|error| {
+        spawn_bounded_decode(slots, move || {
+            let _fetch_permit = fetch_permit;
+            let raw = decode_hex(&hex).map_err(|error| {
+                BackendError::Unexpected(format!(
+                    "remote zakura sent invalid transaction hex: {error}"
+                ))
+            })?;
+            if raw.len() > MAX_TRANSACTION_BYTES {
+                return Err(BackendError::Unexpected(format!(
+                    "remote zakura sent oversized transaction ({} bytes)",
+                    raw.len()
+                )));
+            }
+            let mut cursor = std::io::Cursor::new(raw.as_slice());
+            let transaction =
+                zakura_chain::serialization::ZcashDeserialize::zcash_deserialize(&mut cursor)
+                    .map_err(|error| {
                         BackendError::Unexpected(format!(
                             "remote zakura sent invalid transaction bytes: {error}"
                         ))
                     })?;
-                if cursor.position() as usize != raw.len() {
-                    return Err(BackendError::Unexpected(format!(
-                        "remote zakura sent {} trailing bytes after transaction {expected}",
-                        raw.len() - cursor.position() as usize
-                    )));
-                }
-                let actual = Transaction::hash(&transaction);
-                if actual != expected {
-                    return Err(BackendError::Unexpected(format!(
-                        "remote zakura sent transaction {actual} for {expected}"
-                    )));
-                }
-                Ok(raw)
-            })
+            if cursor.position() as usize != raw.len() {
+                return Err(BackendError::Unexpected(format!(
+                    "remote zakura sent {} trailing bytes after transaction {expected}",
+                    raw.len() - cursor.position() as usize
+                )));
+            }
+            let actual = Transaction::hash(&transaction);
+            if actual != expected {
+                return Err(BackendError::Unexpected(format!(
+                    "remote zakura sent transaction {actual} for {expected}"
+                )));
+            }
+            Ok(raw)
         })
         .await
-        .map_err(|error| BackendError::Unavailable(format!("decode task failed: {error}")))?
     }
 }

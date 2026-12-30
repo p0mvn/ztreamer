@@ -783,3 +783,73 @@ async fn unrecognized_format_0_scheme_returns_unimplemented_without_rpc() {
     ));
     assert_eq!(mock.seen().len(), after_connect);
 }
+
+#[tokio::test]
+async fn raw_transaction_fetch_budget_bounds_node_fetches_and_rejects_excess_waiters() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let block = block_1();
+    let tx = block.transactions[0].clone();
+    let txid = tx.hash();
+    let block_hash = block.hash();
+    let payload = transaction_object(&tx, Some(block::Height(1)), Some(block_hash));
+    let expected_bytes = tx.zcash_serialize_to_vec().unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let entered_clone = Arc::clone(&entered);
+    let tx_fetches = Arc::new(AtomicUsize::new(0));
+    let tx_fetches_clone = Arc::clone(&tx_fetches);
+    let mock = mainnet(1, move |method, _| match method {
+        "getrawtransaction" => {
+            let n = tx_fetches_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                entered_clone.notify_one();
+                Reply::Delay(
+                    std::time::Duration::from_millis(250),
+                    Box::new(Reply::Result(payload.clone())),
+                )
+            } else {
+                Reply::Result(payload.clone())
+            }
+        }
+        _ => Reply::Close,
+    })
+    .await;
+
+    // 1 active fetch slot, 1 queued waiter slot, separate from the 64-slot decode pool.
+    let backend = Arc::new(backend(&mock).await.with_tx_fetch_budget(1, 1));
+
+    // Call 1 takes the single active fetch slot and pauses in the node RPC.
+    let first = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { backend.raw_transaction(txid).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified()).await.unwrap();
+    assert_eq!(tx_fetches.load(Ordering::SeqCst), 1);
+    // Decode semaphore is completely separate and untouched while fetching.
+    assert_eq!(
+        backend.decode_slots.available_permits(),
+        super::node_bytes::DEFAULT_MAX_CONCURRENT_DECODES
+    );
+
+    // Call 2 takes the single waiter slot and must NOT issue a node RPC while waiting.
+    let second = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move { backend.raw_transaction(txid).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(tx_fetches.load(Ordering::SeqCst), 1, "queued waiter must wait before calling node");
+
+    // Call 3 exceeds active + waiter slots and fails immediately with Unavailable without RPC.
+    let err = backend.raw_transaction(txid).await.unwrap_err();
+    assert!(matches!(err, BackendError::Unavailable(_)), "expected Unavailable, got {err:?}");
+    assert_eq!(tx_fetches.load(Ordering::SeqCst), 1, "rejected caller must not call node");
+
+    // Once Call 1 completes fetch + decode, Call 2 acquires the slot and succeeds too.
+    let first_tx = first.await.unwrap().unwrap().unwrap();
+    let second_tx = second.await.unwrap().unwrap().unwrap();
+    assert_eq!(first_tx.data, expected_bytes);
+    assert_eq!(second_tx.data, expected_bytes);
+    assert_eq!(tx_fetches.load(Ordering::SeqCst), 2);
+}
