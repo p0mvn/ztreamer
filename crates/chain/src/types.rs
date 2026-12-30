@@ -12,9 +12,7 @@ use crate::codec::{CodecError, CompactBlockRecord, TreeSizes, ironwood_payloads_
 
 /// Fixed byte length of each opaque payload entry in a v7 `(4, 1)` `IronwoodJoinSplit` bundle.
 ///
-/// Tracks `orchard::bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN` from `zakura-orchard`
-/// (`1,952` bytes on pinned `58530c03`; automatically becomes `1,690` once `zakura-core/common#1456`
-/// and its `zakura` bump land).
+/// The protocol requires 1,690 bytes per encrypted output, including padding.
 pub const IRONWOOD_OPAQUE_PAYLOAD_BYTES: usize =
     orchard::bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN;
 

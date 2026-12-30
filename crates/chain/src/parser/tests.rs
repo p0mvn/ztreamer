@@ -1473,7 +1473,7 @@ fn pq_shielded_extracts_joinsplit_payloads_and_codec_enforces_width() {
         assert_eq!(compact.ironwood_actions.len(), outputs);
         assert_eq!(payloads.tx_index, 5);
         assert_eq!(payloads.action_count as usize, outputs);
-        assert_eq!(usize::from(payloads.payload_len), IRONWOOD_OPAQUE_PAYLOAD_BYTES);
+        assert_eq!(payloads.payload_len, 1_690);
 
         let expanded = payloads.try_to_vec_of_bytes().unwrap();
         assert_eq!(expanded.len(), outputs);
@@ -1493,9 +1493,14 @@ fn pq_shielded_extracts_joinsplit_payloads_and_codec_enforces_width() {
         assert_eq!(compact.ironwood_actions, original.ironwood_actions);
     }
 
-    for bad_len in
-        [0usize, 4, IRONWOOD_OPAQUE_PAYLOAD_BYTES - 1, IRONWOOD_OPAQUE_PAYLOAD_BYTES + 1, 2048]
-    {
+    for bad_len in [
+        0usize,
+        4,
+        IRONWOOD_OPAQUE_PAYLOAD_BYTES - 1,
+        IRONWOOD_OPAQUE_PAYLOAD_BYTES + 1,
+        1_952,
+        2048,
+    ] {
         let bad = IronwoodTxPayloads {
             tx_index: 0,
             action_count: 1,
