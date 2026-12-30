@@ -157,9 +157,10 @@ pub struct GrpcLimits {
     /// `None` sets no limit.
     pub max_concurrent_streams: Option<NonZeroU32>,
     /// The server-wide concurrency limits of the wallet service, over all connections. Currently
-    /// [`WorkLimits::ranges`], [`WorkLimits::mempool`], [`WorkLimits::unary_block`],
-    /// [`WorkLimits::send_transaction`], and [`WorkLimits::recovery`] are enforced by the RPC
-    /// handlers; the remaining classes take effect as follow-up changes wire them in.
+    /// [`WorkLimits::ranges`], [`WorkLimits::mempool`], [`WorkLimits::address`],
+    /// [`WorkLimits::unary_block`], [`WorkLimits::send_transaction`], and [`WorkLimits::recovery`]
+    /// are enforced by the RPC handlers; the remaining classes take effect as follow-up changes
+    /// wire them in.
     pub work: WorkLimits,
 }
 

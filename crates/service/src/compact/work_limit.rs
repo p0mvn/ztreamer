@@ -42,11 +42,14 @@ pub const DEFAULT_MAX_CONCURRENT_MEMPOOL: NonZeroUsize = NonZeroUsize::new(32).u
 /// headroom for public servers while still bounding per-stream task and memory count.
 pub const DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
-/// The default number of transparent-address requests (history, UTXOs, and balances) that run at a
-/// time. These queries hit the node's transparent address index and can hold a streaming producer
-/// or materialize large UTXO/txid responses; 32 allows parallel wallet checks without saturating
-/// backend address-index capacity.
+/// The default number of transparent-address balance and UTXO requests that run at a time. Kept
+/// separate from [`DEFAULT_MAX_CONCURRENT_ADDRESS_HISTORY`] so slow or stalled history streams
+/// cannot starve balance and UTXO lookups.
 pub const DEFAULT_MAX_CONCURRENT_ADDRESS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+
+/// The default number of transparent-address history streams (`GetTaddressTransactions` and
+/// `GetTaddressTxids`) that run at a time.
+pub const DEFAULT_MAX_CONCURRENT_ADDRESS_HISTORY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 /// The default number of uncached tree-state and subtree-root requests that run at a time. Cache
 /// and index hits bypass this limit; misses perform remote RPCs, blocking frontier decodes, or
@@ -303,8 +306,11 @@ pub(crate) enum WorkClass {
     Mempool,
     /// Long-lived `GetMempoolStream` streams.
     MempoolStream,
-    /// Transparent-address history, UTXO, and balance requests.
+    /// Transparent-address balance and UTXO requests.
     Address,
+    /// Transparent-address transaction history streams (`GetTaddressTransactions`,
+    /// `GetTaddressTxids`).
+    AddressHistory,
     /// Uncached `GetTreeState`, `GetLatestTreeState`, and `GetSubtreeRoots` work.
     TreeState,
     /// `GetBlock` and `GetBlockNullifiers` unary lookups.
@@ -323,6 +329,7 @@ impl WorkClass {
             Self::Mempool => "mempool",
             Self::MempoolStream => "mempool_stream",
             Self::Address => "address",
+            Self::AddressHistory => "address_history",
             Self::TreeState => "tree_state",
             Self::UnaryBlock => "unary_block",
             Self::SendTransaction => "send_transaction",
@@ -336,7 +343,7 @@ impl WorkClass {
     /// bound; small fixed-size requests allow a 4x burst queue.
     const fn max_waiters(self, limit: NonZeroUsize) -> usize {
         match self {
-            Self::Mempool | Self::SendTransaction => limit.get(),
+            Self::Mempool | Self::SendTransaction | Self::AddressHistory => limit.get(),
             Self::Recovery => limit.get().saturating_mul(2),
             Self::Ranges
             | Self::MempoolStream
@@ -359,7 +366,7 @@ impl WorkClass {
 /// clones of a service. `None` sets no limit for a class. Start from [`Self::default`] and
 /// override individual classes with the `with_*` builders.
 ///
-/// Currently [`Self::ranges`], [`Self::mempool`], [`Self::unary_block`],
+/// Currently [`Self::ranges`], [`Self::mempool`], [`Self::address`], [`Self::unary_block`],
 /// [`Self::send_transaction`], and [`Self::recovery`] are enforced by `CompactService`; the
 /// remaining classes are defined here for follow-up changes that wire them into their handlers and
 /// CLI flags.
@@ -380,6 +387,7 @@ pub struct WorkLimits {
     mempool: Option<NonZeroUsize>,
     mempool_streams: Option<NonZeroUsize>,
     address: Option<NonZeroUsize>,
+    address_history: Option<NonZeroUsize>,
     tree_state: Option<NonZeroUsize>,
     unary_block: Option<NonZeroUsize>,
     send_transaction: Option<NonZeroUsize>,
@@ -395,6 +403,8 @@ impl WorkLimits {
     pub const DEFAULT_MEMPOOL_STREAMS: NonZeroUsize = DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS;
     /// Default limit for [`Self::address`].
     pub const DEFAULT_ADDRESS: NonZeroUsize = DEFAULT_MAX_CONCURRENT_ADDRESS;
+    /// Default limit for [`Self::address_history`].
+    pub const DEFAULT_ADDRESS_HISTORY: NonZeroUsize = DEFAULT_MAX_CONCURRENT_ADDRESS_HISTORY;
     /// Default limit for [`Self::tree_state`].
     pub const DEFAULT_TREE_STATE: NonZeroUsize = DEFAULT_MAX_CONCURRENT_TREE_STATE;
     /// Default limit for [`Self::unary_block`].
@@ -425,10 +435,19 @@ impl WorkLimits {
         self
     }
 
-    /// Sets the maximum concurrent transparent-address requests. `None` sets no limit.
+    /// Sets the maximum concurrent transparent-address balance and UTXO requests. `None` sets no
+    /// limit.
     #[must_use]
     pub const fn with_address(mut self, limit: Option<NonZeroUsize>) -> Self {
         self.address = limit;
+        self
+    }
+
+    /// Sets the maximum concurrent transparent-address history streams (`GetTaddressTransactions`
+    /// and `GetTaddressTxids`). `None` sets no limit.
+    #[must_use]
+    pub const fn with_address_history(mut self, limit: Option<NonZeroUsize>) -> Self {
+        self.address_history = limit;
         self
     }
 
@@ -476,9 +495,14 @@ impl WorkLimits {
         self.mempool_streams
     }
 
-    /// Returns the transparent-address concurrency limit, or `None` when unlimited.
+    /// Returns the transparent-address balance/UTXO concurrency limit, or `None` when unlimited.
     pub const fn address(self) -> Option<NonZeroUsize> {
         self.address
+    }
+
+    /// Returns the transparent-address history concurrency limit, or `None` when unlimited.
+    pub const fn address_history(self) -> Option<NonZeroUsize> {
+        self.address_history
     }
 
     /// Returns the tree-state concurrency limit, or `None` when unlimited.
@@ -510,6 +534,7 @@ impl Default for WorkLimits {
             mempool: Some(Self::DEFAULT_MEMPOOL),
             mempool_streams: Some(Self::DEFAULT_MEMPOOL_STREAMS),
             address: Some(Self::DEFAULT_ADDRESS),
+            address_history: Some(Self::DEFAULT_ADDRESS_HISTORY),
             tree_state: Some(Self::DEFAULT_TREE_STATE),
             unary_block: Some(Self::DEFAULT_UNARY_BLOCK),
             send_transaction: Some(Self::DEFAULT_SEND_TRANSACTION),
@@ -526,6 +551,7 @@ pub(crate) struct WorkLimiters {
     mempool: WorkLimit,
     mempool_streams: WorkLimit,
     address: WorkLimit,
+    address_history: WorkLimit,
     tree_state: WorkLimit,
     unary_block: WorkLimit,
     send_transaction: WorkLimit,
@@ -540,6 +566,7 @@ impl WorkLimiters {
             mempool: WorkLimit::new(WorkClass::Mempool, limits.mempool),
             mempool_streams: WorkLimit::new(WorkClass::MempoolStream, limits.mempool_streams),
             address: WorkLimit::new(WorkClass::Address, limits.address),
+            address_history: WorkLimit::new(WorkClass::AddressHistory, limits.address_history),
             tree_state: WorkLimit::new(WorkClass::TreeState, limits.tree_state),
             unary_block: WorkLimit::new(WorkClass::UnaryBlock, limits.unary_block),
             send_transaction: WorkLimit::new(WorkClass::SendTransaction, limits.send_transaction),
@@ -554,6 +581,7 @@ impl WorkLimiters {
             WorkClass::Mempool => &self.mempool,
             WorkClass::MempoolStream => &self.mempool_streams,
             WorkClass::Address => &self.address,
+            WorkClass::AddressHistory => &self.address_history,
             WorkClass::TreeState => &self.tree_state,
             WorkClass::UnaryBlock => &self.unary_block,
             WorkClass::SendTransaction => &self.send_transaction,
@@ -583,11 +611,12 @@ mod tests {
     use super::*;
     use crate::test_utils::EphemeralService;
 
-    const ALL_CLASSES: [WorkClass; 8] = [
+    const ALL_CLASSES: [WorkClass; 9] = [
         WorkClass::Ranges,
         WorkClass::Mempool,
         WorkClass::MempoolStream,
         WorkClass::Address,
+        WorkClass::AddressHistory,
         WorkClass::TreeState,
         WorkClass::UnaryBlock,
         WorkClass::SendTransaction,
@@ -718,6 +747,7 @@ mod tests {
             .with_mempool(NonZeroUsize::new(2))
             .with_mempool_streams(NonZeroUsize::new(1))
             .with_address(NonZeroUsize::new(1))
+            .with_address_history(NonZeroUsize::new(1))
             .with_tree_state(NonZeroUsize::new(1))
             .with_unary_block(NonZeroUsize::new(2))
             .with_send_transaction(None)
@@ -728,6 +758,7 @@ mod tests {
 
         // Saturating one class shares slots across clones without blocking other classes.
         let _address_held = service.work_limit(WorkClass::Address).admit().await.unwrap();
+        let _history_held = service.work_limit(WorkClass::AddressHistory).admit().await.unwrap();
         let _mempool_a = service.work_limit(WorkClass::Mempool).admit().await.unwrap();
         let _mempool_b = clone.work_limit(WorkClass::Mempool).admit().await.unwrap();
         let _stream_held = service.work_limit(WorkClass::MempoolStream).admit().await.unwrap();
@@ -746,6 +777,10 @@ mod tests {
         let error = clone.work_limit(WorkClass::Address).admit().await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert!(error.message().contains("address"), "{}", error.message());
+
+        let error = clone.work_limit(WorkClass::AddressHistory).admit().await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(error.message().contains("address-history"), "{}", error.message());
 
         let error = clone.work_limit(WorkClass::TreeState).admit().await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
