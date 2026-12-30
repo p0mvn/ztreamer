@@ -60,7 +60,7 @@ use crate::{
     DaemonConfig, ReadinessConfig,
     launcher::Launcher,
     remote::RemoteNode,
-    telemetry::GrpcSpan,
+    telemetry::{GrpcMetricsLayer, GrpcSpan},
     test_utils::{free_addr, latest_block_at, node_with_chain_name, remote_config, remote_mode},
 };
 
@@ -198,7 +198,9 @@ async fn daemon_with_retry(
     };
     let client = remote.client(Path::new("/nonexistent/zakura/.cookie")).unwrap();
     let node = RemoteNode::new(client, replica);
-    Launcher::new(config, Server::builder().layer(GrpcSpan::layer())).run(node, signal).await
+    Launcher::new(config, Server::builder().layer(GrpcSpan::layer()).layer(GrpcMetricsLayer::new()))
+        .run(node, signal)
+        .await
 }
 
 /// Runs the replica with no signal until it stops by itself, and gives the error. Asserts that

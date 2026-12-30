@@ -21,11 +21,14 @@ ed25519-zebra.workspace = true
 eyre = "0.6"
 getrandom = "0.4"
 http = "1"
+http-body = "1"
+metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.17.2", default-features = false, features = ["http-listener"] }
 opentelemetry = { version = "0.33", optional = true }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "trace"], optional = true }
 opentelemetry_sdk = { version = "0.33", optional = true }
 percent-encoding = "2"
+pin-project-lite = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
 tonic = { version = "0.14.6", features = ["tls-ring"] }
@@ -33,6 +36,7 @@ tonic-health = "0.14.6"
 tonic-reflection.workspace = true
 tower-http = { version = "0.7", default-features = false, features = ["trace"] }
 tower-layer = "0.3"
+tower-service = "0.3"
 tracing = "0.1"
 tracing-opentelemetry = { version = "0.34", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -53,6 +57,8 @@ ztreamer-sync = { path = "../sync", version = "0.5.0-rc.1" }
 
 [dev-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+criterion = { version = "0.8", features = ["async_tokio"] }
+http-body-util = "0.1"
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "trace"] }
 serde_json = "1"
 tempfile = "3"
@@ -66,4 +72,9 @@ ztreamer-embedded = { path = "../embedded", features = ["test-utils"] }
 ztreamer-import = { path = "../import", features = ["test-utils"] }
 ztreamer-index = { path = "../index", features = ["test-utils"] }
 ztreamer-remote = { path = "../remote", features = ["test-utils"] }
+ztreamer-service = { path = "../service", features = ["test-utils"] }
 ztreamer-snapshot = { path = "../snapshot", features = ["test-utils"] }
+
+[[bench]]
+name = "grpc_metrics"
+harness = false

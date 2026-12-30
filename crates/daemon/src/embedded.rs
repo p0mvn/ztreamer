@@ -220,7 +220,7 @@ mod tests {
     use crate::{
         DaemonConfig, GrpcLimits, IndexConfig, Mode, ReadinessConfig, ServerConfig, SyncConfig,
         launcher::Launcher,
-        telemetry::GrpcSpan,
+        telemetry::{GrpcMetricsLayer, GrpcSpan},
         test_utils::{free_addr, latest_block_at, run_in_subprocess},
     };
 
@@ -325,13 +325,14 @@ mod tests {
         let signal = CancellationToken::new();
         let received = signal.clone().cancelled_owned();
         let daemon = tokio::spawn(
-            Launcher::new(daemon_config, Server::builder().layer(GrpcSpan::layer())).run(
-                node,
-                async move {
-                    received.await;
-                    Ok(())
-                },
-            ),
+            Launcher::new(
+                daemon_config,
+                Server::builder().layer(GrpcSpan::layer()).layer(GrpcMetricsLayer::new()),
+            )
+            .run(node, async move {
+                received.await;
+                Ok(())
+            }),
         );
 
         let genesis_hash = regtest_genesis_block().hash();

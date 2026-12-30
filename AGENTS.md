@@ -85,7 +85,7 @@ Generated protobuf modules in `crates/protocol/src/lib.rs` carry a targeted
 - Event levels: `trace` rare and verbose, `debug` sparingly, `info` default, `warn`
   potential issues, `error` prevents operation.
 - Fields: OTel keys for RPC and network (`rpc.system`, `rpc.method`,
-  `rpc.grpc.status_code`, `client.address`, `server.address`). Snake case for domain
+  `rpc.grpc.status_code`, `server.address`). Snake case for domain
   fields: a height ends in `_height`, a count is a plain noun (`blocks`, `bytes`). `%` for
   `Display`, `?` only for a type with no `Display`.
 - Declare each field that code records later as `tracing::field::Empty`. A record into a
@@ -102,7 +102,8 @@ Generated protobuf modules in `crates/protocol/src/lib.rs` carry a targeted
 - Never hold `span.enter()` across `.await`. Clippy refuses it
   (`await-holding-invalid-types` in `clippy.toml`).
 - Record a field that costs much only under `tracing::enabled!(Level::TRACE)`.
-- Never put a seed, a cookie or RPC credentials in a field.
+- Never put a client IP or peer address, a seed, a cookie or RPC credentials in a field, log
+  line, metric label, error message, or debug output.
 - Test spans with `ztreamer_chain::test_utils::capture_spans`.
 
 ### Metrics

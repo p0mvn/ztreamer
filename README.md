@@ -121,6 +121,17 @@ An unavailable index returns a retryable error. Neither method forwards queries 
 A computed root describes the indexed block. Wallets must separately decide whether they trust
 the endpoint and whether the root is eligible for spending.
 
+### Prometheus gRPC metrics
+
+The Prometheus endpoint (`--metrics-listen`, `/metrics`) exposes per-method gRPC metrics matching `lightwalletd` 0.7.0 / `go-grpc-prometheus` v1.2.0 names, labels, and default histogram buckets so existing dashboards and alerts carry over:
+
+- `grpc_server_started_total{grpc_type,grpc_service,grpc_method}` — counter of started RPCs.
+- `grpc_server_handled_total{grpc_type,grpc_service,grpc_method,grpc_code}` — counter of completed RPCs by gRPC status code (`OK`, `Canceled`, `NotFound`, `InvalidArgument`, `OutOfRange`, `Unavailable`, `Unimplemented`, etc.), recorded once when the response body ends (including streaming calls and client cancellations).
+- `grpc_server_handling_seconds{grpc_type,grpc_service,grpc_method}` — Prometheus histogram (`_bucket`, `_sum`, `_count`) of end-to-end handling duration including response streaming, using `go-grpc-prometheus` default buckets (`0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10` seconds). Other ztreamer histograms remain summaries.
+- `ztreamer_grpc_in_flight{grpc_type,grpc_service,grpc_method}` — gauge of currently active RPCs.
+
+Unrecognized request paths are collapsed to `grpc_type="unknown"`, `grpc_service="unknown"`, `grpc_method="unknown"` to bound label cardinality. Client IP addresses are never recorded in metrics, traces, or logs.
+
 ## Logs and traces
 
 | Flag | Environment | Default | Effect |
@@ -154,6 +165,9 @@ ztreamerd implements all `lightwallet-protocol` methods, with these differences:
 - `GetBlockRange` accepts transparent and (with `--pq-compact-support`) post-quantum transparent filters, but these requests do not use the index. Do not use ztreamerd for transparent scans.
 - `GetTaddressBalanceStream` accepts up to 10,000 messages per request.
   Repeated addresses count toward the limit. Each address contributes to the balance once.
+- Block-hash byte order matches `lightwalletd`:
+  - **Display (big-endian) byte order**: `GetTreeState` (`BlockID.hash` request bytes and `TreeState.hash` hex string) and `GetSubtreeRoots` (`SubtreeRoot.completingBlockHash`). No internal-order fallback is accepted on `GetTreeState`.
+  - **Internal (little-endian) byte order**: `GetBlock` and `GetBlockNullifiers` (`BlockID.hash` request bytes), `GetLatestBlock` (`BlockID.hash`), and `CompactBlock.hash` / `CompactBlock.prevHash`.
 
 In the embedded mode, ztreamerd serves 24 of the 27 JSON-RPC requests of Zaino direct mode. It does not serve `getblockdeltas`, `getspentinfo` and `gettxoutsetinfo`.
 

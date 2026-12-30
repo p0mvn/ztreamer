@@ -12,6 +12,7 @@ mod health;
 mod index_pass;
 mod launcher;
 mod lifecycle;
+mod metrics;
 mod metrics_endpoint;
 mod node;
 mod reflection;
@@ -30,5 +31,8 @@ pub use config::{
 pub use daemon::run_daemon;
 pub use remote::RemoteConfig;
 pub use replicate::ReplicaSource;
-pub use telemetry::{LogFormat, OtlpConfig, TelemetryConfig, TelemetryGuard, init_telemetry};
+pub use telemetry::{
+    GrpcMetricsLayer, GrpcMetricsService, LogFormat, MetricsBody, MetricsFuture, OtlpConfig,
+    TelemetryConfig, TelemetryGuard, init_telemetry,
+};
 pub use ztreamer_service::{CacheConfig, WorkLimits};

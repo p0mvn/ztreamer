@@ -29,7 +29,7 @@ use super::*;
 use crate::{
     DaemonConfig, Mode,
     launcher::Launcher,
-    telemetry::GrpcSpan,
+    telemetry::{GrpcMetricsLayer, GrpcSpan},
     test_utils::{free_addr, latest_block_at, node_with_chain_name, remote_config, remote_mode},
 };
 
@@ -81,8 +81,11 @@ fn node(config: &DaemonConfig) -> RemoteNode {
 /// Runs the daemon with no signal, until it stops by itself.
 async fn run(config: DaemonConfig) -> Result<()> {
     let node = node(&config);
-    let daemon = Launcher::new(config, Server::builder().layer(GrpcSpan::layer()))
-        .run(node, future::pending());
+    let daemon = Launcher::new(
+        config,
+        Server::builder().layer(GrpcSpan::layer()).layer(GrpcMetricsLayer::new()),
+    )
+    .run(node, future::pending());
     timeout(Duration::from_secs(30), daemon).await.expect("the daemon stops by itself")
 }
 
@@ -105,13 +108,14 @@ impl Daemon {
         let node = node(&config);
         let signal = CancellationToken::new();
         let received = signal.clone().cancelled_owned();
-        let daemon = Launcher::new(config, Server::builder().layer(GrpcSpan::layer())).run(
-            node,
-            async move {
-                received.await;
-                Ok(())
-            },
-        );
+        let daemon = Launcher::new(
+            config,
+            Server::builder().layer(GrpcSpan::layer()).layer(GrpcMetricsLayer::new()),
+        )
+        .run(node, async move {
+            received.await;
+            Ok(())
+        });
         Self { signal, task: tokio::spawn(daemon) }
     }
 
@@ -299,13 +303,16 @@ async fn fresh_regtest_identifies_genesis_and_indexes_without_a_snapshot() {
     let remote = node(&config);
     let signal = CancellationToken::new();
     let received = signal.clone().cancelled_owned();
-    let task = tokio::spawn(Launcher::new(config, Server::builder().layer(GrpcSpan::layer())).run(
-        remote,
-        async move {
+    let task = tokio::spawn(
+        Launcher::new(
+            config,
+            Server::builder().layer(GrpcSpan::layer()).layer(GrpcMetricsLayer::new()),
+        )
+        .run(remote, async move {
             received.await;
             Ok(())
-        },
-    ));
+        }),
+    );
 
     let latest = latest_block_at(grpc, 0, Duration::from_secs(30)).await;
     assert_eq!(latest.hash, block.hash().0);

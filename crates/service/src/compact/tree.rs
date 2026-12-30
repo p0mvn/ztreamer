@@ -7,6 +7,7 @@ use tonic::Status;
 use tracing::Span;
 use zakura_chain::{
     block,
+    serialization::BytesInDisplayOrder as _,
     subtree::{NoteCommitmentSubtreeIndex, TRACKED_SUBTREE_HEIGHT},
 };
 use ztreamer_backend::TreeState;
@@ -68,9 +69,16 @@ impl CachedRoots {
 impl CompactService {
     /// Answers `GetTreeState`: from the in-memory cache, else the note commitment trees of the
     /// index when they reach the block, else from the backend.
-    pub async fn tree_state(&self, request: proto::BlockId) -> Result<proto::TreeState, Status> {
+    ///
+    /// Matches `lightwalletd`: when `request.hash` is non-empty, it is interpreted in display
+    /// (big-endian) byte order, with no internal-order fallback.
+    pub async fn tree_state(
+        &self,
+        mut request: proto::BlockId,
+    ) -> Result<proto::TreeState, Status> {
         let snapshot = self.snapshot();
         ensure_ready(&snapshot)?;
+        request.hash.reverse();
         let key = BlockKey::try_from(request)?;
         self.tree_state_in_snapshot(&snapshot, key).await
     }
@@ -392,7 +400,7 @@ impl CompactService {
                 };
                 answer.push(Ok(proto::SubtreeRoot {
                     root_hash,
-                    completing_block_hash: hash.0.to_vec(),
+                    completing_block_hash: hash.bytes_in_display_order().to_vec(),
                     completing_block_height: u64::from(height),
                 }));
             }
@@ -477,7 +485,10 @@ fn valid_prefix_in_view(
             (None, Some(index)) => indexed_hash(index, snapshot.generation, &mut reader, height),
         };
         match hash {
-            Ok(hash) if hash.0.as_slice() == root.completing_block_hash.as_slice() => {
+            Ok(hash)
+                if hash.bytes_in_display_order().as_slice()
+                    == root.completing_block_hash.as_slice() =>
+            {
                 return Some(len);
             }
             Ok(_) | Err(IndexError::Coverage { .. }) => {}
@@ -508,7 +519,7 @@ mod tests {
 
     use serde_json::json;
     use tokio_stream::StreamExt;
-    use zakura_chain::parameters::Network;
+    use zakura_chain::{parameters::Network, serialization::BytesInDisplayOrder as _};
     use zakura_rpc::client::GetBlockchainInfoResponse;
     use ztreamer_chain::{codec::CompactBlockRecord, test_utils::mixed_records};
     use ztreamer_index::index::BlockId;
@@ -638,7 +649,7 @@ mod tests {
                     .map(|i| {
                         (
                             [vec![i as u8], vec![0; 31]].concat(),
-                            hash(ends[i]).0.to_vec(),
+                            hash(ends[i]).bytes_in_display_order().to_vec(),
                             u64::from(ends[i]),
                         )
                     })
@@ -656,7 +667,7 @@ mod tests {
         ctx.follower.publish_head(ctx.state, (1_006..=1_010).map(record).collect()).unwrap();
         let all = roots(&ctx, proto::ShieldedProtocol::Sapling, 0, 0).await.unwrap();
         assert_eq!(all.len(), 9);
-        assert_eq!(all[8].1, hash(1_010).0.to_vec());
+        assert_eq!(all[8].1, hash(1_010).bytes_in_display_order().to_vec());
         assert_eq!(subtree_starts(&mock), vec![0, 0, 8]);
     }
 
@@ -722,7 +733,7 @@ mod tests {
         ctx.follower.publish_head(committed, volatile_fork.clone()).unwrap();
         assert_eq!(
             roots(&ctx, sapling, 0, 0).await.unwrap()[2].1,
-            volatile_fork[0].hash.0.to_vec()
+            volatile_fork[0].hash.bytes_in_display_order().to_vec()
         );
         assert_eq!(subtree_starts(&mock), vec![0, 3, 3, 2]);
 
@@ -740,13 +751,198 @@ mod tests {
             .unwrap();
         ctx.follower.publish_head(reorged, volatile.to_vec()).unwrap();
         let after_durable = roots(&ctx, sapling, 0, 0).await.unwrap();
-        assert_eq!(after_durable[1].1, durable[1].hash.0.to_vec());
-        assert_eq!(after_durable[2].1, volatile[0].hash.0.to_vec());
+        assert_eq!(after_durable[1].1, durable[1].hash.bytes_in_display_order().to_vec());
+        assert_eq!(after_durable[2].1, volatile[0].hash.bytes_in_display_order().to_vec());
         assert_eq!(subtree_starts(&mock), vec![0, 3, 3, 2, 1]);
 
         // Deep reorg recovery bypasses the cache.
         ctx.follower.begin_recovery();
         assert_eq!(roots(&ctx, sapling, 1, 2).await.unwrap().len(), 2);
         assert_eq!(subtree_starts(&mock), vec![0, 3, 3, 2, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn tree_state_accepts_display_order_hash_only_while_block_stays_internal_order() {
+        let mut records = mixed_records(8);
+        // Asymmetric mainnet-style hashes with leading zeros in display order.
+        let indexed_hash: zakura_chain::block::Hash =
+            "00000000000000003700000a1b2c3d4e5f60718293a4b5c6d7e8f90123456789".parse().unwrap();
+        let volatile_hash: zakura_chain::block::Hash =
+            "00000000008f9ac0112233445566778899aabbccddeeff0011223344a49151fe".parse().unwrap();
+        assert_ne!(indexed_hash.0, indexed_hash.bytes_in_display_order());
+        assert_ne!(volatile_hash.0, volatile_hash.bytes_in_display_order());
+
+        records[5].hash = indexed_hash;
+        records[6].previous_hash = indexed_hash;
+        records[6].hash = volatile_hash;
+        records[7].previous_hash = volatile_hash;
+
+        let ctx = EphemeralService::with_records(&records[..6], None).await;
+        ctx.follower.publish_head(ctx.state, records[6..].to_vec()).unwrap();
+        while ctx.index.extend_trees(4).unwrap().is_some() {}
+
+        // Indexed block: GetTreeState accepts display order (uncached then cached), rejects internal.
+        for _ in 0..2 {
+            let state = ctx
+                .service
+                .tree_state(proto::BlockId {
+                    height: 0,
+                    hash: indexed_hash.bytes_in_display_order().to_vec(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(state.height, 5);
+            assert_eq!(state.hash, indexed_hash.to_string());
+        }
+        assert_eq!(
+            ctx.service
+                .tree_state(proto::BlockId { height: 0, hash: indexed_hash.0.to_vec() })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+
+        // Volatile head block: GetTreeState accepts display order, rejects internal.
+        let volatile_state = ctx
+            .service
+            .tree_state(proto::BlockId {
+                height: 0,
+                hash: volatile_hash.bytes_in_display_order().to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(volatile_state.height, 6);
+        assert_eq!(volatile_state.hash, volatile_hash.to_string());
+        assert_eq!(
+            ctx.service
+                .tree_state(proto::BlockId { height: 0, hash: volatile_hash.0.to_vec() })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+
+        // Invalid length still fails with INVALID_ARGUMENT.
+        assert_eq!(
+            ctx.service
+                .tree_state(proto::BlockId { height: 0, hash: vec![0xab; 31] })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // Shared BlockKey stays internal order: GetBlockNullifiers accepts internal order and
+        // rejects display order, and GetBlock rejects display order as NotFound (internal order
+        // finds the indexed record before attempting transparent overlay from EmptyChain).
+        let block = ctx
+            .service
+            .block(proto::BlockId { height: 0, hash: indexed_hash.0.to_vec() }, true)
+            .await
+            .unwrap();
+        assert_eq!(block.height, 5);
+        assert_eq!(block.hash, indexed_hash.0.to_vec());
+        for nullifiers in [false, true] {
+            assert_eq!(
+                ctx.service
+                    .block(
+                        proto::BlockId {
+                            height: 0,
+                            hash: indexed_hash.bytes_in_display_order().to_vec(),
+                        },
+                        nullifiers,
+                    )
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::NotFound
+            );
+        }
+        assert_ne!(
+            ctx.service
+                .block(proto::BlockId { height: 0, hash: indexed_hash.0.to_vec() }, false)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn subtree_roots_asymmetric_display_order_across_cache_refresh_reorg_and_uncached() {
+        let ends = Arc::new(Mutex::new(vec![10, 1_007]));
+        let (ctx, mock) = subtree_service(Arc::clone(&ends)).await;
+        let sapling = proto::ShieldedProtocol::Sapling;
+
+        // Replace volatile height 1,007 with a Sapling-subtree-0-shaped asymmetric hash starting
+        // with 00000000008f9ac0 and ending with a49151fe in display order.
+        let ref_hash: zakura_chain::block::Hash =
+            "00000000008f9ac0112233445566778899aabbccddeeff0011223344a49151fe".parse().unwrap();
+        let mut head: Vec<_> = (1_006..=1_009).map(record).collect();
+        head[1].hash = ref_hash;
+        head[2].previous_hash = ref_hash;
+        ctx.follower.publish_head(ctx.state, head.clone()).unwrap();
+
+        let initial = roots(&ctx, sapling, 0, 0).await.unwrap();
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[1].1, ref_hash.bytes_in_display_order().to_vec());
+        assert!(hex::encode(&initial[1].1).starts_with("00000000008f9ac0"));
+        assert!(hex::encode(&initial[1].1).ends_with("a49151fe"));
+        assert_ne!(initial[1].1, ref_hash.0.to_vec());
+        assert_eq!(subtree_starts(&mock), vec![0]);
+
+        let cached_arc = Arc::clone(
+            &ctx.service.subtree_roots[sapling as usize]
+                .state
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .roots,
+        );
+
+        // Cache hit on the same view returns identical display-order bytes with no backend call.
+        assert_eq!(roots(&ctx, sapling, 0, 0).await.unwrap(), initial);
+        assert_eq!(subtree_starts(&mock), vec![0]);
+
+        // Forward tip extension must recognise the cached display-order hash in valid_prefix_in_view
+        // and query only from watermark index 2, reusing the existing Arc.
+        let mut extended = head.clone();
+        let mut b1010 = record(1_010);
+        b1010.previous_hash = extended.last().unwrap().hash;
+        extended.push(b1010);
+        ctx.follower.publish_head(ctx.state, extended).unwrap();
+        assert_eq!(roots(&ctx, sapling, 0, 0).await.unwrap(), initial);
+        assert!(Arc::ptr_eq(
+            &cached_arc,
+            &ctx.service.subtree_roots[sapling as usize]
+                .state
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .roots,
+        ));
+        assert_eq!(subtree_starts(&mock), vec![0, 2]);
+
+        // Reorg at completing height 1,007 invalidates index 1 and emits the fork hash in display order.
+        let fork_hash: zakura_chain::block::Hash =
+            "0000000000abcdef0123456789abcdef0123456789abcdef01234567deadbeef".parse().unwrap();
+        let mut reorg_head: Vec<_> = (1_006..=1_009).map(record).collect();
+        reorg_head[1].hash = fork_hash;
+        reorg_head[2].previous_hash = fork_hash;
+        ctx.follower.publish_head(ctx.state, reorg_head).unwrap();
+        let after_reorg = roots(&ctx, sapling, 0, 0).await.unwrap();
+        assert_eq!(after_reorg[0].1, hash(10).bytes_in_display_order().to_vec());
+        assert_eq!(after_reorg[1].1, fork_hash.bytes_in_display_order().to_vec());
+        assert_eq!(subtree_starts(&mock), vec![0, 2, 1]);
+
+        // Uncached path (deep reorg recovery) also emits display-order hashes.
+        ctx.follower.begin_recovery();
+        let uncached = roots(&ctx, sapling, 0, 0).await.unwrap();
+        assert_eq!(uncached[0].1, hash(10).bytes_in_display_order().to_vec());
+        assert_eq!(uncached[1].1, fork_hash.bytes_in_display_order().to_vec());
+        assert_eq!(subtree_starts(&mock), vec![0, 2, 1, 0]);
     }
 }

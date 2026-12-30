@@ -4,8 +4,10 @@
 use std::net::SocketAddr;
 
 use eyre::{Result, WrapErr};
-use metrics_exporter_prometheus::PrometheusBuilder;
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use tracing::info;
+
+use crate::metrics::{GRPC_HANDLING_SECONDS, GRPC_HANDLING_SECONDS_BUCKETS};
 
 /// The Prometheus endpoint at one address.
 #[derive(Clone, Copy, Debug)]
@@ -20,11 +22,22 @@ impl MetricsEndpoint {
     /// caller. It fails when the address is in use, or when the process has a recorder.
     pub(crate) fn start(self) -> Result<()> {
         let Self(address) = self;
-        PrometheusBuilder::new()
+        prometheus_builder()?
             .with_http_listener(address)
             .install()
             .wrap_err_with(|| format!("open the metrics endpoint at {address}"))?;
         info!(%address, "opened the metrics endpoint");
         Ok(())
     }
+}
+
+/// Configures Prometheus buckets exclusively for `grpc_server_handling_seconds`, leaving all
+/// existing summary metrics untouched.
+pub(crate) fn prometheus_builder() -> Result<PrometheusBuilder> {
+    PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            Matcher::Full(GRPC_HANDLING_SECONDS.to_owned()),
+            GRPC_HANDLING_SECONDS_BUCKETS,
+        )
+        .wrap_err("configure Prometheus buckets for grpc_server_handling_seconds")
 }

@@ -10,16 +10,20 @@
 
 mod config;
 mod grpc;
+mod grpc_metrics;
 #[cfg(feature = "otlp")]
 mod otlp;
 
 use eyre::{Result, WrapErr};
 use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-pub use self::config::{LogFormat, OtlpConfig, TelemetryConfig};
 pub(crate) use self::grpc::{GrpcRouter, GrpcServer, GrpcSpan};
 #[cfg(feature = "otlp")]
 use self::otlp::OtlpExport;
+pub use self::{
+    config::{LogFormat, OtlpConfig, TelemetryConfig},
+    grpc_metrics::{GrpcMetricsLayer, GrpcMetricsService, MetricsBody, MetricsFuture},
+};
 
 /// The trace export of a build without the `otlp` feature. No value of it exists: the guard
 /// of such a build holds `None`.

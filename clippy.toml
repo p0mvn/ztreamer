@@ -2,3 +2,13 @@ too-large-for-stack = 128
 large-error-threshold = 256
 # A span guard held across `.await` puts the events of other tasks into the span.
 await-holding-invalid-types = ["tracing::span::Entered", "tracing::span::EnteredSpan"]
+# Privacy: client IP addresses must never be read or recorded.
+disallowed-types = [
+    { path = "tonic::transport::server::TcpConnectInfo", reason = "client IP addresses must never be recorded" },
+    { path = "tonic::transport::server::TlsConnectInfo", reason = "client IP addresses must never be recorded" },
+]
+disallowed-methods = [
+    { path = "tonic::Request::remote_addr", reason = "client IP addresses must never be recorded" },
+    { path = "tokio::net::TcpStream::peer_addr", reason = "client IP addresses must never be recorded" },
+    { path = "std::net::TcpStream::peer_addr", reason = "client IP addresses must never be recorded" },
+]

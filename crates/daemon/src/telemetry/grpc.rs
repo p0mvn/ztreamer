@@ -4,16 +4,15 @@ use std::time::Duration;
 
 use http::{HeaderMap, Request, Response};
 use percent_encoding::percent_decode_str;
-use tonic::transport::{
-    Server,
-    server::{Router, TcpConnectInfo, TlsConnectInfo},
-};
+use tonic::transport::{Server, server::Router};
 use tower_http::{
     classify::{GrpcErrorsAsFailures, GrpcFailureClass, SharedClassifier},
     trace::{MakeSpan, OnEos, OnFailure, OnResponse, TraceLayer},
 };
 use tower_layer::{Identity, Stack};
 use tracing::{Span, field::Empty};
+
+use super::GrpcMetricsLayer;
 
 /// The layer that makes a `grpc.request` span for each request of the gRPC server. The span
 /// stays open until the response body ends, thus it covers a server stream. A stream that the
@@ -28,11 +27,11 @@ pub(crate) type GrpcTraceLayer = TraceLayer<
     GrpcSpan,
 >;
 
-/// The gRPC server with [`GrpcTraceLayer`].
-pub(crate) type GrpcServer = Server<Stack<GrpcTraceLayer, Identity>>;
+/// The gRPC server with [`GrpcTraceLayer`] and [`GrpcMetricsLayer`].
+pub(crate) type GrpcServer = Server<Stack<GrpcMetricsLayer, Stack<GrpcTraceLayer, Identity>>>;
 
 /// The services of a [`GrpcServer`].
-pub(crate) type GrpcRouter = Router<Stack<GrpcTraceLayer, Identity>>;
+pub(crate) type GrpcRouter = Router<Stack<GrpcMetricsLayer, Stack<GrpcTraceLayer, Identity>>>;
 
 /// The callbacks of [`GrpcTraceLayer`]: they make the span and record the outcome.
 #[derive(Clone, Copy, Debug)]
@@ -55,13 +54,6 @@ impl<B> MakeSpan<B> for GrpcSpan {
     fn make_span(&mut self, request: &Request<B>) -> Span {
         let path = request.uri().path().trim_start_matches('/');
         let (service, method) = path.split_once('/').unwrap_or((path, ""));
-        let extensions = request.extensions();
-        let client = extensions
-            .get::<TcpConnectInfo>()
-            .or_else(|| {
-                extensions.get::<TlsConnectInfo<TcpConnectInfo>>().map(TlsConnectInfo::get_ref)
-            })
-            .and_then(TcpConnectInfo::remote_addr);
         tracing::info_span!(
             parent: None,
             "grpc.request",
@@ -70,7 +62,6 @@ impl<B> MakeSpan<B> for GrpcSpan {
             rpc.system = "grpc",
             rpc.service = service,
             rpc.method = method,
-            client.address = client.map(|address| tracing::field::display(address.ip())),
             rpc.grpc.status_code = Empty,
             otel.status_code = Empty,
             otel.status_description = Empty,
@@ -169,7 +160,13 @@ mod tests {
                 );
                 let mut client =
                     ReplicatorClient::connect(format!("http://{address}")).await.unwrap();
-                client.get_export_info(EmptyRequest {}).await.unwrap();
+                let mut export_req = tonic::Request::new(EmptyRequest {});
+                export_req
+                    .metadata_mut()
+                    .insert("x-forwarded-for", "203.0.113.42".parse().unwrap());
+                export_req.metadata_mut().insert("forwarded", "for=203.0.113.42".parse().unwrap());
+                export_req.metadata_mut().insert("x-real-ip", "203.0.113.42".parse().unwrap());
+                client.get_export_info(export_req).await.unwrap();
                 let request = ListRangesRequest { from_start_height: 0 };
                 let mut ranges = client.list_ranges(request).await.unwrap().into_inner();
                 while ranges.next().await.is_some() {}
@@ -187,11 +184,32 @@ mod tests {
                 "rpc.method": "GetExportInfo",
                 "otel.name": "ztreamer.replicate.Replicator/GetExportInfo",
                 "rpc.service": "ztreamer.replicate.Replicator",
-                "client.address": "127.0.0.1",
+                "client.address": null,
                 "rpc.grpc.status_code": 0,
                 "otel.status_code": null,
             }),
         );
+        // Client IP and proxy forwarding headers must never appear in any server span or event.
+        for span in closed_spans(&lines, "grpc.request") {
+            let serialized = span.to_string();
+            for forbidden in
+                ["127.0.0.1", "203.0.113.42", "client.address", "x-forwarded-for", "x-real-ip"]
+            {
+                assert!(
+                    !serialized.contains(forbidden),
+                    "grpc.request span leaked {forbidden} in {serialized}"
+                );
+            }
+        }
+        for line in &lines {
+            let serialized = line.to_string();
+            for forbidden in ["203.0.113.42", "client.address", "x-forwarded-for", "x-real-ip"] {
+                assert!(
+                    !serialized.contains(forbidden),
+                    "telemetry leaked {forbidden} in {serialized}"
+                );
+            }
+        }
         // A stream records its status from the trailers at its end.
         assert_request_span(
             &lines,

@@ -20,7 +20,7 @@ use ztreamer_sync::pipeline::PipelineConfig;
 
 use crate::{
     remote::RemoteConfig,
-    telemetry::{GrpcServer, GrpcSpan},
+    telemetry::{GrpcMetricsLayer, GrpcServer, GrpcSpan},
 };
 
 /// The configuration of the daemon.
@@ -145,7 +145,7 @@ impl ServerConfig {
                     .wrap_err("configure gRPC TLS")?
             }
         };
-        Ok(server.layer(GrpcSpan::layer()))
+        Ok(server.layer(GrpcSpan::layer()).layer(GrpcMetricsLayer::new()))
     }
 }
 
