@@ -13,7 +13,7 @@ normalized for the repository hygiene gate:
 
 The server reports the wire version `v0.7.0`. The message, field, enum and RPC
 definitions match `zcash/lightwallet-protocol` at `f32801f231d57228546f4b237b5fdb10cbb7854b`
-(`v0.7.0`), apart from the local extension below. The two upstream revisions
+(`v0.7.0`), apart from the local extensions below. The two upstream revisions
 differ in comments and whitespace.
 
 Local deviations:
@@ -28,11 +28,15 @@ Local deviations:
 - `CompactTx.ironwoodSpendNullifiers = 13` carries key-switch spends without a
   paired output. Read these alongside Ironwood actions when tracking spends.
   Only actions append commitments. Older clients miss unpaired spends.
-- `service.proto`: none.
+- `CompactTx.ironwoodPayloadTails = 14` carries the last 32 bytes of each Ironwood JoinSplit
+  payload, one for each Ironwood action. Only builds with the `ironwood-payload-tails` feature
+  store them, and only a request that asks for them gets them.
+- `service.proto`: `BlockRange.ironwoodPayloadTails = 4` and
+  `GetMempoolTxRequest.ironwoodPayloadTails = 4` ask for the tails, and
+  `LightdInfo.ironwoodPayloadTailsSupport = 21` says that the server has them.
 
-The diff below reports these local additions on `compact_formats.proto`. Remove them from the
-diff output before you compare the remainder with upstream; `service.proto` should produce
-an empty diff.
+The diffs below report these local additions. Remove them from the diff output before you compare
+the remainder with upstream.
 
 Use the adjacent `COMMIT` file as the machine-readable source of this pin when
 deciding whether a future upstream protocol change is an intentional Zinder

@@ -13,6 +13,9 @@ workspace = true
 # Stores and serves `[2^64] * epk` for each Orchard and Ironwood action. It changes the record
 # format, so an index built with it is incompatible with one built without it.
 epk-shift = ["dep:pasta_curves"]
+# Stores and serves the last 32 bytes of each Ironwood JoinSplit payload. It changes the record
+# format in the same way.
+ironwood-payload-tails = []
 # Shared test and benchmark fixtures in `ztreamer_chain::test_utils`.
 test-utils = ["dep:serde_json", "dep:tracing", "dep:tracing-subscriber", "dep:zakura-test"]
 

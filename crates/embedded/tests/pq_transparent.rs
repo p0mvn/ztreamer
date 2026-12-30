@@ -216,6 +216,7 @@ async fn regtest_embedded_serves_pq_txids_balances_and_mixed_utxos_in_chain_orde
             start: Some(proto::BlockId { height: start, hash: Vec::new() }),
             end: Some(proto::BlockId { height: end, hash: Vec::new() }),
             pool_types: Vec::new(),
+            ironwood_payload_tails: false,
         }),
     };
     for mut stream in [
@@ -322,6 +323,7 @@ async fn regtest_embedded_serves_pq_txids_balances_and_mixed_utxos_in_chain_orde
             start: Some(proto::BlockId { height: 4, hash: Vec::new() }),
             end: Some(proto::BlockId { height: 10, hash: Vec::new() }),
             pool_types: Vec::new(),
+            ironwood_payload_tails: false,
         }),
     };
     assert_eq!(

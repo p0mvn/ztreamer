@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Digest,
     epk_shift::shifted_ephemeral_key,
+    payload_tail,
     types::{CompactSaplingOutput, CompactShieldedAction},
 };
 use zakura_chain::{
@@ -650,6 +651,7 @@ fn reference(transaction: &Transaction, index: u64) -> CompactTransaction {
         fee,
         orchard_spend_nullifiers: Vec::new(),
         ironwood_spend_nullifiers: Vec::new(),
+        ironwood_payload_tails: Vec::new(),
         sapling_spends,
         sapling_outputs,
         orchard_actions: transaction.orchard_actions().map(action).collect(),
@@ -1412,4 +1414,57 @@ fn pq_shielded_coins_change_fees_without_changing_compact_notes() {
         assert_eq!(i64::from(tx.fee), i64::from(original.fee) + delta);
         assert!(parse_transaction(&with_coin(switch, delta), hash, 0).is_err());
     }
+}
+
+/// Overwrites the payload of each Ironwood output of `bytes`: the payload of output `i` is
+/// `0xa0 + i`, and its last 32 bytes are `i + 1`. The payloads end the effects of the bundle.
+fn with_known_payloads(bytes: &[u8], outputs: usize) -> Vec<u8> {
+    use zcash_primitives::transaction::v7::Envelope;
+    const PAYLOAD_BYTES: usize = 1_952;
+    let (header, deltas, mut effects, auth) = Envelope::read(bytes).unwrap().into_parts();
+    let data = &mut effects.last_mut().unwrap().data;
+    let start = data.len() - outputs * PAYLOAD_BYTES;
+    for (i, payload) in (0..).zip(data[start..].as_chunks_mut::<PAYLOAD_BYTES>().0) {
+        let (head, tail) = payload.split_at_mut(PAYLOAD_BYTES - 32);
+        head.fill(0xa0 + i);
+        tail.fill(1 + i);
+    }
+    let mut wire = Vec::new();
+    Envelope::new(header, deltas, effects, auth).unwrap().write(&mut wire).unwrap();
+    wire
+}
+
+#[test]
+fn payload_tails_follow_the_ironwood_actions() {
+    let hash = zakura_chain::transaction::Hash([1; 32]);
+    let [sapling, two_switches, switch, payment] = PQ_SHIELDED;
+    // The Orchard switch has two JoinSplits of two outputs. The payment has one of two outputs
+    // and one of five.
+    for (wire, outputs) in [(two_switches, 4), (switch, 2), (payment, 7)] {
+        let tx = parse_transaction(&with_known_payloads(wire, outputs), hash, 0).unwrap();
+        let tails: Vec<_> = (1..=outputs as u8).map(|byte| [byte; 32]).collect();
+        assert_eq!(tx.ironwood_actions.len(), outputs);
+        assert_eq!(tx.ironwood_payload_tails, if payload_tail::ENABLED { tails } else { vec![] });
+        // The payload changes nothing else.
+        let original = parse_transaction(wire, hash, 0).unwrap();
+        assert_eq!(tx.ironwood_actions, original.ironwood_actions);
+    }
+    assert!(parse_transaction(sapling, hash, 0).unwrap().ironwood_payload_tails.is_empty());
+}
+
+#[test]
+fn transactions_without_joinsplits_have_no_payload_tails() {
+    let actions: usize = BLOCKS
+        .iter()
+        .filter_map(|bytes| {
+            let height = Block::zcash_deserialize(*bytes).ok()?.coinbase_height()?.0;
+            parse_raw_block_at_height(bytes, height).ok()
+        })
+        .flat_map(|parsed| parsed.block.transactions)
+        .map(|tx| {
+            assert!(tx.ironwood_payload_tails.is_empty());
+            tx.orchard_actions.len() + tx.ironwood_actions.len()
+        })
+        .sum();
+    assert!(actions > 0);
 }

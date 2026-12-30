@@ -13,7 +13,10 @@ use zakura_chain::{
 
 use ztreamer_backend::StateBackend;
 
-use ztreamer_chain::codec::{RecordHeader, StoredBlock};
+use ztreamer_chain::{
+    codec::{RecordHeader, StoredBlock},
+    payload_tail,
+};
 use ztreamer_index::index::Index;
 use ztreamer_protocol::{RpcStream, proto};
 use ztreamer_sync::head::ServingSnapshot;
@@ -256,6 +259,7 @@ impl CompactService {
             lightwallet_protocol_version: "v0.7.0".to_owned(),
             pq_transparent_support: self.backend.supports_pq_transparent(),
             pq_compact_support: self.pq_compact_support,
+            ironwood_payload_tails_support: payload_tail::ENABLED,
             ..Default::default()
         }
     }

@@ -12,6 +12,8 @@ workspace = true
 [features]
 # Records with shifted ephemeral keys; see `ztreamer-chain/epk-shift`.
 epk-shift = ["ztreamer-chain/epk-shift"]
+# Records with Ironwood payload tails; see `ztreamer-chain/ironwood-payload-tails`.
+ironwood-payload-tails = ["ztreamer-chain/ironwood-payload-tails"]
 # Shared test and benchmark fixtures in `ztreamer_index::test_utils`.
 test-utils = ["ztreamer-chain/test-utils"]
 

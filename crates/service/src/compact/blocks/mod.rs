@@ -114,11 +114,7 @@ impl CompactService {
         request: Request<proto::BlockRange>,
         nullifiers: bool,
     ) -> Result<EncodedRangeFrames, Status> {
-        let pools = PoolSelection::from_range_request(
-            &request.get_ref().pool_types,
-            nullifiers,
-            self.pq_compact_support,
-        )?;
+        let pools = self.range_pools(request.get_ref(), nullifiers)?;
         let (start, end) = range_heights(request.get_ref())?;
         if self.range_needs_full_blocks(pools, start, end) {
             return Ok(EncodedRangeFrames::Fallback(request));
@@ -140,11 +136,7 @@ impl CompactService {
         request: proto::BlockRange,
         nullifiers: bool,
     ) -> Result<RpcStream<EncodedCompactBlock>, Status> {
-        let pools = PoolSelection::from_range_request(
-            &request.pool_types,
-            nullifiers,
-            self.pq_compact_support,
-        )?;
+        let pools = self.range_pools(&request, nullifiers)?;
         let (start, end) = range_heights(&request)?;
         if self.range_needs_full_blocks(pools, start, end) {
             return Ok(Box::pin(
@@ -156,7 +148,7 @@ impl CompactService {
         } else {
             pools.upgrade_pre_ironwood(self.range_has_ironwood(start, end))
         };
-        if !nullifiers && pools.is_all() {
+        if !nullifiers && pools.is_passthrough() {
             return self
                 .range_as(request, |record: EncodedBlockRecord| Ok(record.block))
                 .await
@@ -171,11 +163,7 @@ impl CompactService {
         request: proto::BlockRange,
         nullifiers: bool,
     ) -> Result<RpcStream<proto::CompactBlock>, Status> {
-        let pools = PoolSelection::from_range_request(
-            &request.pool_types,
-            nullifiers,
-            self.pq_compact_support,
-        )?;
+        let pools = self.range_pools(&request, nullifiers)?;
         let (start, end) = range_heights(&request)?;
         let (blocks, permit) = self
             .range_as(request, move |record: ProtobufBlockRecord| {
@@ -218,6 +206,16 @@ impl CompactService {
                     Some(block)
                 }),
         ))
+    }
+
+    /// The fields that `request` selects. A nullifier request ignores the payload tail flag.
+    fn range_pools(
+        &self,
+        request: &proto::BlockRange,
+        nullifiers: bool,
+    ) -> Result<PoolSelection, Status> {
+        PoolSelection::from_range_request(&request.pool_types, nullifiers, self.pq_compact_support)?
+            .with_payload_tails(request.ironwood_payload_tails && !nullifiers)
     }
 
     fn pq_compact_active_at(&self, height: u32) -> bool {

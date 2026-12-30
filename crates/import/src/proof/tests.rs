@@ -45,6 +45,7 @@ fn shielded(height: u32, sapling: &[u64], orchard: &[u64], ironwood: &[u64]) -> 
         fee: 0,
         orchard_spend_nullifiers: Vec::new(),
         ironwood_spend_nullifiers: Vec::new(),
+        ironwood_payload_tails: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: sapling
             .iter()

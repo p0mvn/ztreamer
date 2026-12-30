@@ -7,7 +7,7 @@ use zakura_chain::block;
 use ztreamer_protocol::{EncodedCompactBlock, compact_bytes, proto};
 
 use crate::{
-    epk_shift,
+    epk_shift, payload_tail,
     protobuf::{ACTION_BASE_FIELD_LEN, ACTION_SHIFTED_FIELD_LEN, ProtoLayout, TxFilter},
     types::CompactTransaction,
 };
@@ -15,13 +15,24 @@ use crate::{
 /// The number of blocks in a sealed range.
 pub const RANGE_SIZE: u32 = 1_000;
 
-/// The format version of one block record. Records with shifted ephemeral keys (the `epk-shift`
-/// feature) are version 2.
-pub(crate) const BLOCK_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 2 } else { 1 };
-/// The format version of the packed range blobs that the index writes. Ranges of records with
-/// shifted ephemeral keys are version 2, so replicas and snapshots of the other format are
-/// refused.
-pub const RANGE_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 2 } else { 1 };
+/// The format version of one block record. Each combination of the features that add stored data
+/// has its own version:
+///
+/// | Version | `epk-shift` | `ironwood-payload-tails` |
+/// | ------- | ----------- | ------------------------ |
+/// | 1       | no          | no                       |
+/// | 2       | yes         | no                       |
+/// | 3       | no          | yes                      |
+/// | 4       | yes         | yes                      |
+pub(crate) const BLOCK_FORMAT_VERSION: u8 = match (epk_shift::ENABLED, payload_tail::ENABLED) {
+    (false, false) => 1,
+    (true, false) => 2,
+    (false, true) => 3,
+    (true, true) => 4,
+};
+/// The format version of the packed range blobs that the index writes: the version of the
+/// records in the range. Thus replicas and snapshots of another format are refused.
+pub const RANGE_FORMAT_VERSION: u8 = BLOCK_FORMAT_VERSION;
 /// The largest encoded compact block record.
 pub const MAX_RECORD_BYTES: usize = 2_000_000;
 
@@ -369,9 +380,10 @@ impl CompactBlockRecord {
     }
 
     /// Checks the rules that a stored record must obey and that the protobuf decode does not
-    /// check: each compact transaction must contain shielded data, as emitted by the parser.
+    /// check: each compact transaction must contain shielded data, and its payload tails must be
+    /// absent or match its Ironwood actions one to one, as emitted by the parser.
     pub fn check(&self) -> Result<(), CodecError> {
-        if self.transactions.iter().any(|tx| !tx.has_payload()) {
+        if self.transactions.iter().any(|tx| !tx.has_payload() || !tx.has_paired_tails()) {
             return Err(CodecError::InvalidRecord);
         }
         Ok(())
@@ -408,6 +420,7 @@ impl CompactBlockRecord {
                         + 128 * tx.sapling_outputs.len() as u128
                         + ACTION_SIZE_BOUND * tx.orchard_actions.len() as u128
                         + ACTION_SIZE_BOUND * tx.ironwood_actions.len() as u128
+                        + 34 * tx.ironwood_payload_tails.len() as u128
                 })
                 .sum::<u128>();
         usize::try_from(size)

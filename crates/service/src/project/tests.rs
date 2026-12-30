@@ -1048,6 +1048,79 @@ fn key_switch_spends_are_visible_only_in_the_requested_pool() {
     }
 }
 
+/// A block with a plain Ironwood Action transaction, then one with JoinSplits.
+fn payload_tail_record() -> CompactBlockRecord {
+    let mut record = every_pool_record();
+    let mut joinsplits = record.transactions[0].clone();
+    joinsplits.index += 1;
+    joinsplits.ironwood_actions = vec![action(13), action(14)];
+    joinsplits.ironwood_payload_tails = vec![[21; 32], [22; 32]];
+    record.transactions.push(joinsplits);
+    record
+}
+
+#[test]
+fn payload_tails_need_a_request_and_the_ironwood_pool() {
+    let record = payload_tail_record();
+    let encoded = EncodedCompactBlock::from(record.to_proto());
+    let orchard =
+        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap();
+    for (pools, requested, nullifiers) in [
+        (all_pools(), true, false),
+        (all_pools(), false, false),
+        (all_pools(), true, true),
+        (orchard, true, false),
+    ] {
+        let pools = PoolSelection { ironwood_payload_tails: requested, ..pools };
+        let block = project_block(record.to_proto(), pools, nullifiers);
+        let expected: &[Vec<u8>] = if requested && pools.ironwood && !nullifiers {
+            &[vec![21; 32], vec![22; 32]]
+        } else {
+            &[]
+        };
+        assert!(block.vtx[0].ironwood_payload_tails.is_empty());
+        assert_eq!(block.vtx[1].ironwood_payload_tails, expected);
+        let wire = WireProjector::new(pools, nullifiers).project_block(&encoded).unwrap();
+        assert_eq!(wire.to_bytes(), block.encode_to_vec());
+        if !nullifiers {
+            let converted: Vec<_> = record
+                .transactions
+                .iter()
+                .filter_map(|transaction| convert_transaction(transaction, pools))
+                .collect();
+            assert_eq!(converted, block.vtx);
+        }
+    }
+}
+
+#[test]
+fn a_build_without_payload_tails_refuses_the_request() {
+    assert_eq!(all_pools().with_payload_tails(false).unwrap(), all_pools());
+    let requested = all_pools().with_payload_tails(true);
+    if payload_tail::ENABLED {
+        assert!(requested.unwrap().is_passthrough());
+        assert!(!all_pools().is_passthrough());
+    } else {
+        assert_eq!(requested.unwrap_err().code(), tonic::Code::Unimplemented);
+        assert!(all_pools().is_passthrough());
+    }
+}
+
+#[test]
+fn mempool_transactions_carry_requested_payload_tails() {
+    let wire = include_bytes!("../../../chain/src/parser/v7/fixtures/mixed-payment.bin");
+    let transactions = [(wire.to_vec(), transaction::Hash([1; 32]))];
+    let tails = |pools| {
+        let compact = compact_mempool_txs(&transactions, pools, &[]).unwrap();
+        assert_eq!(compact[0].ironwood_actions.len(), 7);
+        compact[0].ironwood_payload_tails.len()
+    };
+    assert_eq!(tails(all_pools()), 0);
+    if let Ok(pools) = all_pools().with_payload_tails(true) {
+        assert_eq!(tails(pools), 7);
+    }
+}
+
 fn every_pool_record() -> CompactBlockRecord {
     CompactBlockRecord {
         height: 7,
@@ -1060,6 +1133,7 @@ fn every_pool_record() -> CompactBlockRecord {
             fee: 20_000,
             orchard_spend_nullifiers: Vec::new(),
             ironwood_spend_nullifiers: Vec::new(),
+            ironwood_payload_tails: Vec::new(),
             sapling_spends: vec![[7; 32]],
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [8; 32],

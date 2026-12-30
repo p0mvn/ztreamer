@@ -141,6 +141,10 @@ pub struct CompactTransaction {
     pub ironwood_spend_nullifiers: Vec<Digest>,
     pub orchard_actions: Vec<CompactShieldedAction>,
     pub ironwood_actions: Vec<CompactShieldedAction>,
+    /// The [`payload_tail`](crate::payload_tail::payload_tail) of each Ironwood action, in the
+    /// same order. Empty when the transaction has no Ironwood JoinSplits, and in builds without
+    /// the `ironwood-payload-tails` feature.
+    pub ironwood_payload_tails: Vec<Digest>,
 }
 
 /// Converts a ZIP 248 v7 fee bundle delta (bundle type 5) into `CompactTx.fee`.
@@ -167,6 +171,12 @@ impl CompactTransaction {
             || !self.ironwood_spend_nullifiers.is_empty()
             || !self.orchard_actions.is_empty()
             || !self.ironwood_actions.is_empty()
+    }
+
+    /// Whether the transaction has no payload tails, or one for each Ironwood action.
+    pub(crate) const fn has_paired_tails(&self) -> bool {
+        self.ironwood_payload_tails.is_empty()
+            || self.ironwood_payload_tails.len() == self.ironwood_actions.len()
     }
 }
 

@@ -256,6 +256,7 @@ fn block_filter(address: String) -> proto::TransparentAddressBlockFilter {
             start: Some(proto::BlockId { height: 1, hash: Vec::new() }),
             end: Some(proto::BlockId { height: 100, hash: Vec::new() }),
             pool_types: Vec::new(),
+            ironwood_payload_tails: false,
         }),
     }
 }
@@ -279,6 +280,7 @@ fn pq_request(start: u64, end: Option<u64>) -> proto::TransparentAddressBlockFil
             start: Some(id(start)),
             end: end.map(id),
             pool_types: Vec::new(),
+            ironwood_payload_tails: false,
         }),
     }
 }

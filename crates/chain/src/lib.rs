@@ -11,6 +11,7 @@
 pub mod codec;
 pub mod epk_shift;
 pub mod parser;
+pub mod payload_tail;
 mod protobuf;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;

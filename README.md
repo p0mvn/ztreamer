@@ -21,6 +21,8 @@ Add `--features otlp` for the trace export over OTLP/gRPC (`--otlp-endpoint`). T
 
 Add `--features epk-shift` to store and serve `[2^64] * epk` for each Orchard and Ironwood action (field 5 of `CompactOrchardAction`). A wallet can use it to do trial decryption with 64 doublings instead of 128. The feature changes the index format. A build with it cannot open, replicate or restore an index of a build without it, so build the index again when you change it.
 
+Add `--features ironwood-payload-tails` to store the last 32 bytes of each Ironwood JoinSplit payload and to serve them to clients that ask (field 14 of `CompactTx`). A wallet that finds its payments by a tag in these bytes then downloads only the full transactions that match. `GetLightdInfo` reports `ironwoodPayloadTailsSupport = true`. The feature changes the index format in the same way as `epk-shift`: a build with it refuses an index, a peer or a snapshot of a build without it, so start with a new index directory. The published mainnet snapshot is of a build without the feature, so on mainnet the remote mode needs a `--replicate-from` source with it.
+
 ### Docker
 
 Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry at `ghcr.io/zcashlabs/ztreamer`:

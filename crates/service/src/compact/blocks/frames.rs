@@ -58,7 +58,7 @@ impl RangeFrameCursor {
     }
 
     fn push_raw_payload(&mut self, payload: &[u8]) -> Result<(), Status> {
-        if !self.nullifiers && self.pools.is_all() {
+        if !self.nullifiers && self.pools.is_passthrough() {
             return self.batcher.push_payload(payload);
         }
         self.scratch.clear();

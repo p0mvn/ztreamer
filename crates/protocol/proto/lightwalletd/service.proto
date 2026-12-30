@@ -56,6 +56,16 @@ message BlockRange {
     BlockID start = 1;
     BlockID end = 2;
     repeated PoolType poolTypes = 3;
+    // Ztreamer extension. Asks `GetBlockRange` for `CompactTx.ironwoodPayloadTails`
+    // next to the Ironwood actions. It selects no pool: a request whose
+    // `poolTypes` leaves out Ironwood gets no tails.
+    //
+    // A server whose `LightdInfo.ironwoodPayloadTailsSupport` is false rejects
+    // the request with `UNIMPLEMENTED`. A server that predates this field
+    // ignores it and returns no tails, so clients MUST check
+    // `ironwoodPayloadTailsSupport` first. `GetBlockRangeNullifiers` and the
+    // transparent address methods ignore this field.
+    bool ironwoodPayloadTails = 4;
 }
 
 // A TxFilter contains the information needed to identify a particular
@@ -140,6 +150,10 @@ message LightdInfo {
     // Clients MUST verify `pqCompactSupport` is true before trusting a
     // `PoolType.PQ_TRANSPARENT` scan as covering a block range.
     bool pqCompactSupport = 20;
+    // Ztreamer extension. True when `GetBlockRange` and `GetMempoolTx` serve
+    // `CompactTx.ironwoodPayloadTails` to a request that asks for them, for
+    // every block of the index.
+    bool ironwoodPayloadTailsSupport = 21;
 }
 
 // TransparentAddressBlockFilter restricts the results of the GRPC methods that
@@ -244,6 +258,8 @@ message GetMempoolTxRequest {
     // the server should default to the legacy behavior of returning only data
     // relevant to the shielded (Sapling, Orchard, and Ironwood) pools.
     repeated PoolType poolTypes = 3;
+    // Ztreamer extension. As `BlockRange.ironwoodPayloadTails`.
+    bool ironwoodPayloadTails = 4;
 }
 
 // The TreeState is derived from the Zcash z_gettreestate rpc.

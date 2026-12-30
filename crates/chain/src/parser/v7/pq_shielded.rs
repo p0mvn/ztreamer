@@ -2,6 +2,7 @@
 use crate::{
     epk_shift::shifted_ephemeral_key,
     parser::{COMPACT_CIPHERTEXT_BYTES, MAX_TRANSACTION_BYTES, TransactionParseError},
+    payload_tail::payload_tail,
     types::{CompactShieldedAction, CompactTransaction},
 };
 
@@ -64,6 +65,7 @@ pub(crate) fn parse(
                 .try_into()
                 .expect("encrypted note contains compact prefix"),
         });
+        compact.ironwood_payload_tails.extend(payload_tail(item.payload.as_bytes()));
     }
     Ok(())
 }

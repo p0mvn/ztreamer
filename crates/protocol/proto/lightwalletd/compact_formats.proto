@@ -123,6 +123,22 @@ message CompactTx {
     // Ironwood key-switch nullifiers without corresponding outputs, in record
     // order. Each is 32 bytes. Nullifiers paired with outputs stay in ironwoodActions.
     repeated bytes ironwoodSpendNullifiers = 13;
+
+    // Ztreamer extension. The last 32 bytes of the payload of each Ironwood
+    // JoinSplit output: one entry of 32 bytes for each entry of
+    // `ironwoodActions`, in the same order.
+    //
+    // Empty when the transaction has no Ironwood JoinSplits. One transaction
+    // never has both plain Ironwood Actions and JoinSplits, so the list is
+    // either empty or as long as `ironwoodActions`. The server does not
+    // interpret the bytes: a wallet can put a tag there, and other wallets put
+    // random filler there.
+    //
+    // Present only when the request sets `ironwoodPayloadTails`, so never in the
+    // result of `GetBlock`, whose request has no such field. Clients MUST
+    // check `LightdInfo.ironwoodPayloadTailsSupport` before they read an empty
+    // list as "no JoinSplits".
+    repeated bytes ironwoodPayloadTails = 14;
 }
 
 // A compact representation of a transparent transaction input.

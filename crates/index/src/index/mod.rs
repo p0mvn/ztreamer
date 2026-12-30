@@ -177,7 +177,7 @@ use tree_extend::TreeRead;
 pub use tree_extend::TreeRows;
 pub use tree_run::{StartFrontiers, TreeRun};
 use writer::IndexWriter;
-use ztreamer_chain::codec::RANGE_SIZE;
+use ztreamer_chain::codec::{RANGE_FORMAT_VERSION, RANGE_SIZE};
 
 /// The LMDB reader slots of the environment. A thread holds a slot from its first read
 /// transaction until it ends: the transactions are thread-local. Thus the limit is above the
@@ -186,9 +186,10 @@ use ztreamer_chain::codec::RANGE_SIZE;
 /// threads used all of them: `MDB_READERS_FULL`. A slot is 64 bytes of the lock file.
 const MAX_READERS: u32 = 1_024;
 
-/// The index schema. An index of records with shifted ephemeral keys (the `epk-shift` feature)
-/// is schema 2, so a build of the other format refuses to open it.
-pub const SCHEMA_VERSION: u32 = if ztreamer_chain::epk_shift::ENABLED { 2 } else { 1 };
+/// The index schema: the format version of its records. The `epk-shift` and
+/// `ironwood-payload-tails` features change it, so a build of another format refuses to open the
+/// index.
+pub const SCHEMA_VERSION: u32 = RANGE_FORMAT_VERSION as u32;
 pub const PERSIST_DEPTH: u32 = 10;
 pub const SEAL_DEPTH: u32 = 100;
 

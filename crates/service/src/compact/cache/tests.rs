@@ -729,6 +729,7 @@ async fn taddress_stream_drop_cancels_pending_transaction_lookup() {
                 start: Some(proto::BlockId { height: 0, hash: Vec::new() }),
                 end: Some(proto::BlockId { height: 150, hash: Vec::new() }),
                 pool_types: Vec::new(),
+                ironwood_payload_tails: false,
             }),
         })
         .await

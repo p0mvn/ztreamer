@@ -112,6 +112,11 @@ impl CompactBlockRecord {
                             .into_iter()
                             .map(decode_action)
                             .collect::<Result<_, _>>()?,
+                        ironwood_payload_tails: tx
+                            .ironwood_payload_tails
+                            .into_iter()
+                            .map(array)
+                            .collect::<Result<_, _>>()?,
                     })
                 })
                 .collect::<Result<_, CodecError>>()?,
@@ -215,6 +220,11 @@ pub(crate) fn transaction(tx: &CompactTransaction) -> proto::CompactTx {
             .collect(),
         actions: tx.orchard_actions.iter().map(action).collect(),
         ironwood_actions: tx.ironwood_actions.iter().map(action).collect(),
+        ironwood_payload_tails: tx
+            .ironwood_payload_tails
+            .iter()
+            .map(|tail| tail.to_vec())
+            .collect(),
         ..Default::default()
     }
 }
@@ -273,6 +283,7 @@ fn transaction_len(tx: &CompactTransaction) -> usize {
         + tx.ironwood_spend_nullifiers.len() * BYTES_32_FIELD_LEN
         + actions_len(&tx.orchard_actions)
         + actions_len(&tx.ironwood_actions)
+        + tx.ironwood_payload_tails.len() * BYTES_32_FIELD_LEN
 }
 
 fn actions_len(actions: &[CompactShieldedAction]) -> usize {
@@ -381,6 +392,9 @@ fn encode_transaction(bytes: &mut Vec<u8>, tx: &CompactTransaction, tx_len: usiz
     }
     for nf in &tx.ironwood_spend_nullifiers {
         put_fixed_bytes::<13, _>(bytes, nf);
+    }
+    for tail in &tx.ironwood_payload_tails {
+        put_fixed_bytes::<14, _>(bytes, tail);
     }
 }
 

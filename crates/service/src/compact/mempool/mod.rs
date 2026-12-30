@@ -128,7 +128,8 @@ impl CompactService {
         request: proto::GetMempoolTxRequest,
     ) -> Result<RpcStream<proto::CompactTx>, Status> {
         let pools =
-            PoolSelection::from_mempool_request(&request.pool_types, self.pq_compact_support)?;
+            PoolSelection::from_mempool_request(&request.pool_types, self.pq_compact_support)?
+                .with_payload_tails(request.ironwood_payload_tails)?;
         let permit = self.work_limit(WorkClass::Mempool).admit().await?;
         let snapshot = self.mempool.snapshot().await?;
         if snapshot.transactions.is_empty() {

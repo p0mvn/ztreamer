@@ -140,7 +140,7 @@ fn block(height: u32) -> proto::BlockId {
 }
 
 fn range(start: u32, end: u32) -> proto::BlockRange {
-    proto::BlockRange { start: Some(block(start)), end: Some(block(end)), pool_types: vec![] }
+    proto::BlockRange { start: Some(block(start)), end: Some(block(end)), ..Default::default() }
 }
 
 async fn drain<M: Message + Default>(

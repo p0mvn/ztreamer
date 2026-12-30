@@ -81,6 +81,7 @@ fn get_block_range(c: &mut Criterion) {
                 start: block_id(start),
                 end: block_id(end),
                 pool_types: Vec::new(),
+                ironwood_payload_tails: false,
             };
             runtime.block_on(async {
                 let mut stream = service.range(range.clone(), false).await.unwrap();

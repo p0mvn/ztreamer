@@ -19,6 +19,7 @@ const TX_ACTIONS: u64 = 6;
 const TX_IRONWOOD_ACTIONS: u64 = 9;
 const TX_ORCHARD_SPEND_NULLIFIERS: u64 = 12;
 const TX_IRONWOOD_SPEND_NULLIFIERS: u64 = 13;
+const TX_IRONWOOD_PAYLOAD_TAILS: u64 = 14;
 const ACTION_NULLIFIER: u64 = 1;
 const EMPTY_CHAIN_METADATA: [u8; 2] = [((BLOCK_CHAIN_METADATA as u8) << 3) | 2, 0];
 
@@ -143,6 +144,9 @@ impl WireProjector {
                 TX_OUTPUTS => self.pools.sapling && !self.nullifiers,
                 TX_ACTIONS | TX_ORCHARD_SPEND_NULLIFIERS => self.pools.orchard,
                 TX_IRONWOOD_ACTIONS | TX_IRONWOOD_SPEND_NULLIFIERS => self.pools.ironwood,
+                TX_IRONWOOD_PAYLOAD_TAILS => {
+                    self.pools.ironwood && self.pools.ironwood_payload_tails && !self.nullifiers
+                }
                 _ => {
                     if modified {
                         self.tx_buf.extend_from_slice(field.bytes);

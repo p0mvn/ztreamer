@@ -398,6 +398,7 @@ mod tests {
             start: Some(proto::BlockId { height: 0, hash: Vec::new() }),
             end: Some(proto::BlockId { height: 1, hash: Vec::new() }),
             pool_types: Vec::new(),
+            ironwood_payload_tails: false,
         };
 
         service
@@ -439,6 +440,7 @@ mod tests {
                     start: Some(block(0)),
                     end: Some(block(0)),
                     pool_types: Vec::new(),
+                    ironwood_payload_tails: false,
                 }
                 .encode_to_vec();
                 let missing = block(9).encode_to_vec();

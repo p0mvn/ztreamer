@@ -13,6 +13,7 @@ use zakura_chain::{
 };
 use ztreamer_chain::{
     parser::parse_transaction,
+    payload_tail,
     types::{CompactShieldedAction, CompactTransaction},
 };
 use ztreamer_protocol::proto;
@@ -30,6 +31,8 @@ pub(crate) struct PoolSelection {
     pub(crate) sapling: bool,
     pub(crate) orchard: bool,
     pub(crate) ironwood: bool,
+    /// The payload tails of the Ironwood actions, when `ironwood` is selected too.
+    pub(crate) ironwood_payload_tails: bool,
 }
 
 impl PoolSelection {
@@ -40,6 +43,7 @@ impl PoolSelection {
         sapling: true,
         orchard: true,
         ironwood: true,
+        ironwood_payload_tails: false,
     };
 
     const NONE: Self = Self {
@@ -48,14 +52,32 @@ impl PoolSelection {
         sapling: false,
         orchard: false,
         ironwood: false,
+        ironwood_payload_tails: false,
     };
 
     pub(crate) const fn is_all(self) -> bool {
         !self.transparent && !self.pq_transparent && self.sapling && self.orchard && self.ironwood
     }
 
-    /// Upgrades a `[Sapling, Orchard]` selection to [`Self::ALL_SHIELDED`] when `ironwood_active`
-    /// is `false`.
+    /// Whether a full projection keeps each byte of a stored record. A build that stores payload
+    /// tails must remove them for a request that does not ask for them.
+    pub(crate) const fn is_passthrough(self) -> bool {
+        self.is_all() && (self.ironwood_payload_tails || !payload_tail::ENABLED)
+    }
+
+    /// Adds the payload tails when `requested`. Fails with `UNIMPLEMENTED` in a build that does
+    /// not store them, so a client cannot read missing tails as "no tails".
+    pub(crate) fn with_payload_tails(self, requested: bool) -> Result<Self, Status> {
+        if requested && !payload_tail::ENABLED {
+            return Err(Status::unimplemented(
+                "ironwoodPayloadTails is not supported by this server (ironwoodPayloadTailsSupport is false)",
+            ));
+        }
+        Ok(Self { ironwood_payload_tails: requested, ..self })
+    }
+
+    /// Upgrades a `[Sapling, Orchard]` selection to every shielded pool when `ironwood_active` is
+    /// `false`.
     ///
     /// Callers must pass `ironwood_active = false` only when the entire requested range is
     /// strictly below `Nu6_3` (or `Nu6_3` is unscheduled on the network), where a consensus-valid
@@ -67,7 +89,7 @@ impl PoolSelection {
             && self.sapling
             && self.orchard
         {
-            Self::ALL_SHIELDED
+            Self { ironwood: true, ..self }
         } else {
             self
         }
@@ -177,6 +199,9 @@ pub(crate) fn project_block(
         if !pools.ironwood {
             tx.ironwood_actions.clear();
             tx.ironwood_spend_nullifiers.clear();
+        }
+        if !pools.ironwood || !pools.ironwood_payload_tails || nullifiers {
+            tx.ironwood_payload_tails.clear();
         }
         if nullifiers {
             for action in tx.actions.iter_mut().chain(&mut tx.ironwood_actions) {
@@ -332,6 +357,11 @@ fn convert_transaction(
         if pools.orchard { convert_actions(&transaction.orchard_actions) } else { Vec::new() };
     let ironwood_actions =
         if pools.ironwood { convert_actions(&transaction.ironwood_actions) } else { Vec::new() };
+    let ironwood_payload_tails = if pools.ironwood && pools.ironwood_payload_tails {
+        transaction.ironwood_payload_tails.iter().map(|tail| tail.to_vec()).collect()
+    } else {
+        Vec::new()
+    };
 
     (!spends.is_empty()
         || !outputs.is_empty()
@@ -349,6 +379,7 @@ fn convert_transaction(
         orchard_spend_nullifiers,
         ironwood_spend_nullifiers,
         ironwood_actions,
+        ironwood_payload_tails,
         ..Default::default()
     })
 }

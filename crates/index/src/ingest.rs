@@ -254,6 +254,7 @@ mod tests {
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
             ironwood_spend_nullifiers: Vec::new(),
+            ironwood_payload_tails: Vec::new(),
             sapling_spends: Vec::new(),
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [1; 32],
@@ -350,6 +351,7 @@ mod tests {
                 fee: 0,
                 orchard_spend_nullifiers: Vec::new(),
                 ironwood_spend_nullifiers: Vec::new(),
+                ironwood_payload_tails: Vec::new(),
                 sapling_spends: vec![[2; 32]],
                 sapling_outputs: Vec::new(),
                 orchard_actions: Vec::new(),

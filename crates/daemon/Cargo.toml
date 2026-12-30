@@ -13,6 +13,9 @@ workspace = true
 # Stores and serves `[2^64] * epk` for each Orchard and Ironwood action, for faster wallet trial
 # decryption. It changes the index format: an index built with it must be built again without it.
 epk-shift = ["ztreamer-index/epk-shift"]
+# Stores the last 32 bytes of each Ironwood JoinSplit payload and serves them on request. It
+# changes the index format in the same way.
+ironwood-payload-tails = ["ztreamer-index/ironwood-payload-tails"]
 # The trace export over OTLP/gRPC. Off by default: it adds about 13 packages to the build.
 otlp = ["dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
 

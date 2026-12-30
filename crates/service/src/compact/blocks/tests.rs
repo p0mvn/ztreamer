@@ -693,6 +693,7 @@ async fn projected_encoded_range_streams_dense_to_sparse_and_single_block_tail()
         fee: 10_000,
         orchard_spend_nullifiers: Vec::new(),
         ironwood_spend_nullifiers: Vec::new(),
+        ironwood_payload_tails: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: vec![action; 60],
@@ -1562,6 +1563,7 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                     fee: 1_000,
                     orchard_spend_nullifiers: Vec::new(),
                     ironwood_spend_nullifiers: Vec::new(),
+                    ironwood_payload_tails: Vec::new(),
                     sapling_spends: vec![[height as u8; 32]],
                     sapling_outputs: vec![CompactSaplingOutput {
                         cmu: [height as u8; 32],
@@ -1578,6 +1580,7 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                         fee: 1_000,
                         orchard_spend_nullifiers: Vec::new(),
                         ironwood_spend_nullifiers: Vec::new(),
+                        ironwood_payload_tails: Vec::new(),
                         sapling_spends: vec![[height as u8; 32]],
                         sapling_outputs: Vec::new(),
                         orchard_actions: vec![make_action(height as u8 + 20)],
@@ -1589,6 +1592,7 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                         fee: 2_000,
                         orchard_spend_nullifiers: Vec::new(),
                         ironwood_spend_nullifiers: Vec::new(),
+                        ironwood_payload_tails: Vec::new(),
                         sapling_spends: Vec::new(),
                         sapling_outputs: Vec::new(),
                         orchard_actions: Vec::new(),
@@ -1708,6 +1712,7 @@ async fn encoded_range_frames_bounds_per_poll_buffering_on_dense_blocks() {
         fee: 10_000,
         orchard_spend_nullifiers: Vec::new(),
         ironwood_spend_nullifiers: Vec::new(),
+        ironwood_payload_tails: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: (0..320)
             .map(|i| CompactSaplingOutput {
@@ -1793,4 +1798,91 @@ async fn encoded_range_frames_bounds_per_poll_buffering_on_dense_blocks() {
     let third = frames.next().await.unwrap().unwrap_err();
     assert_eq!(third.code(), tonic::Code::Unavailable);
     assert!(third.message().contains("reorganized"), "{}", third.message());
+}
+
+/// Each range path, over durable and volatile blocks, serves the payload tails only on request.
+#[tokio::test]
+async fn payload_tails_are_served_only_on_request() {
+    use ztreamer_chain::{
+        payload_tail,
+        types::{CompactShieldedAction, CompactTransaction},
+    };
+
+    let transaction = |index: u64, tails: Vec<[u8; 32]>| CompactTransaction {
+        index,
+        txid: zakura_chain::transaction::Hash([index as u8; 32]),
+        fee: 0,
+        orchard_spend_nullifiers: Vec::new(),
+        ironwood_spend_nullifiers: Vec::new(),
+        ironwood_payload_tails: tails,
+        sapling_spends: Vec::new(),
+        sapling_outputs: Vec::new(),
+        orchard_actions: Vec::new(),
+        ironwood_actions: vec![
+            CompactShieldedAction {
+                nullifier: [1; 32],
+                commitment: [2; 32],
+                ephemeral_key: [3; 32],
+                ephemeral_key_shifted: None,
+                ciphertext: [4; 52],
+            };
+            2
+        ],
+    };
+    let tails = |height: u32| match payload_tail::ENABLED {
+        true => vec![[height as u8; 32], [0xff; 32]],
+        false => Vec::new(),
+    };
+    // Plain Actions first, then JoinSplits.
+    let mut ironwood = 0;
+    let records: Vec<_> = (0..4)
+        .map(|height| {
+            let transactions = vec![transaction(1, Vec::new()), transaction(2, tails(height))];
+            let mut record = ztreamer_chain::test_utils::record(height, transactions);
+            ironwood += 4;
+            record.end_tree_sizes.ironwood = ironwood;
+            record
+        })
+        .collect();
+    let ctx = EphemeralService::with_records(&records[..3], None).await;
+    ctx.follower.publish_head(ctx.state, vec![records[3].clone()]).unwrap();
+    assert_eq!(ctx.service.lightd_info().ironwood_payload_tails_support, payload_tail::ENABLED);
+
+    let requested = |request| proto::BlockRange { ironwood_payload_tails: true, ..request };
+    if !payload_tail::ENABLED {
+        for mode in RANGE_MODES {
+            let refused =
+                open_range_stream(&ctx.service, requested(range(0, 3)), false, mode).await;
+            assert_eq!(refused.err().unwrap().code(), tonic::Code::Unimplemented);
+        }
+        let refused = ctx.service.range(requested(range(0, 3)), false).await;
+        assert_eq!(refused.err().unwrap().code(), tonic::Code::Unimplemented);
+    }
+
+    let ironwood_only = [proto::PoolType::Ironwood as i32];
+    for pools in [&[][..], &ironwood_only] {
+        for (ask, nullifiers) in [(false, false), (true, false), (true, true)] {
+            if ask && !nullifiers && !payload_tail::ENABLED {
+                continue;
+            }
+            let request =
+                proto::BlockRange { ironwood_payload_tails: ask, ..range_with_pools(0, 3, pools) };
+            let decoded = ctx.service.range(request.clone(), nullifiers).await.unwrap();
+            let mut answers = vec![decoded.map(Result::unwrap).collect::<Vec<_>>().await];
+            for mode in RANGE_MODES {
+                let stream =
+                    open_range_stream(&ctx.service, request.clone(), nullifiers, mode).await;
+                answers.push(stream.unwrap().map(Result::unwrap).collect().await);
+            }
+            for blocks in answers {
+                assert_eq!(blocks.len(), 4);
+                for (height, block) in (0..).zip(blocks) {
+                    let expected = if ask && !nullifiers { tails(height) } else { Vec::new() };
+                    assert!(block.vtx[0].ironwood_payload_tails.is_empty());
+                    assert_eq!(block.vtx[1].ironwood_payload_tails, expected);
+                    assert_eq!(block.vtx[1].ironwood_actions.len(), 2);
+                }
+            }
+        }
+    }
 }

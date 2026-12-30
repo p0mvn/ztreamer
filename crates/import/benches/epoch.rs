@@ -52,6 +52,7 @@ fn peak_range() -> (ManifestEntry, Vec<u8>) {
                 fee: 0,
                 orchard_spend_nullifiers: Vec::new(),
                 ironwood_spend_nullifiers: Vec::new(),
+                ironwood_payload_tails: Vec::new(),
                 sapling_spends: Vec::new(),
                 sapling_outputs: outputs,
                 orchard_actions: Vec::new(),

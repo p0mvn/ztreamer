@@ -418,7 +418,7 @@ impl LocalServer {
 /// A block range from `start` to `end`, by height, with the default pools.
 pub fn range(start: u32, end: u32) -> proto::BlockRange {
     let id = |height| Some(proto::BlockId { height: u64::from(height), hash: Vec::new() });
-    proto::BlockRange { start: id(start), end: id(end), pool_types: Vec::new() }
+    proto::BlockRange { start: id(start), end: id(end), ..Default::default() }
 }
 
 /// Timings and sizes from one [`consume`] call.

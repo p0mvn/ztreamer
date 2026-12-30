@@ -67,6 +67,7 @@ impl BenchRange {
                     fee: 0,
                     orchard_spend_nullifiers: Vec::new(),
                     ironwood_spend_nullifiers: Vec::new(),
+                    ironwood_payload_tails: Vec::new(),
                     sapling_spends: Vec::new(),
                     sapling_outputs,
                     orchard_actions: Vec::new(),

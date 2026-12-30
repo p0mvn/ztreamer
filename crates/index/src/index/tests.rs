@@ -683,6 +683,37 @@ fn creates_the_databases_and_checks_chain_identity() {
     assert!(Index::open(&path, 10 * 1024 * 1024, "Mainnet", block::Hash([2; 32])).is_err());
 }
 
+/// An index of a build with other storage features never opens. Thus a build that serves payload
+/// tails cannot read an index without them as "no tails".
+#[test]
+fn refuses_an_index_of_each_other_record_format() {
+    for schema in (1..=4).filter(|schema| *schema != SCHEMA_VERSION) {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open_index(dir.path());
+        let mut txn = index.env.write_txn().unwrap();
+        let metadata = index
+            .env
+            .open_database::<heed::types::Bytes, heed::types::Bytes>(&txn, Some("metadata"))
+            .unwrap()
+            .unwrap();
+        let mut identity = metadata.get(&txn, b"identity").unwrap().unwrap().to_vec();
+        identity[..4].copy_from_slice(&u32::to_be_bytes(schema));
+        metadata.put(&mut txn, b"identity", &identity).unwrap();
+        txn.commit().unwrap();
+        let chain = index.identity();
+        assert!(matches!(chain, Err(IndexError::Identity)), "{schema}");
+        drop(index);
+
+        let size = 10 * 1024 * 1024;
+        for opened in [
+            Index::open(dir.path(), size, "Mainnet", block::Hash([1; 32])),
+            Index::open_existing(dir.path(), size),
+        ] {
+            assert!(matches!(opened, Err(IndexError::Identity)), "{schema}");
+        }
+    }
+}
+
 #[test]
 fn atomically_writes_restarts_and_packs_sealed_ranges() {
     let dir = tempfile::tempdir().unwrap();
