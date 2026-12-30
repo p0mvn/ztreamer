@@ -21,7 +21,8 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
 
     let orchard = project_block(
         record.to_proto(),
-        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap(),
+        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false, false)
+            .unwrap(),
         false,
     );
     assert!(orchard.header.is_empty());
@@ -41,27 +42,29 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
     assert_eq!(nullifiers.chain_metadata.unwrap(), proto::ChainMetadata::default());
 
     let transparent =
-        PoolSelection::from_mempool_request(&[proto::PoolType::Transparent as i32], false).unwrap();
+        PoolSelection::from_mempool_request(&[proto::PoolType::Transparent as i32], false, false)
+            .unwrap();
     assert!(transparent.transparent);
     assert!(!transparent.pq_transparent);
     assert!(!transparent.is_all());
-    let pq = PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], true)
-        .unwrap();
+    let pq =
+        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], true, false)
+            .unwrap();
     assert!(!pq.transparent);
     assert!(pq.pq_transparent);
     assert!(!pq.is_all());
     assert_eq!(
-        PoolSelection::from_mempool_request(&[proto::PoolType::Invalid as i32], false)
+        PoolSelection::from_mempool_request(&[proto::PoolType::Invalid as i32], false, false)
             .unwrap_err()
             .code(),
         tonic::Code::InvalidArgument
     );
     assert_eq!(
-        PoolSelection::from_mempool_request(&[99], false).unwrap_err().code(),
+        PoolSelection::from_mempool_request(&[99], false, false).unwrap_err().code(),
         tonic::Code::InvalidArgument
     );
     assert_eq!(
-        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], false)
+        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], false, false)
             .unwrap_err()
             .code(),
         tonic::Code::Unimplemented
@@ -69,6 +72,7 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
     assert_eq!(
         PoolSelection::from_mempool_request(
             &[proto::PoolType::Orchard as i32, proto::PoolType::PqTransparent as i32],
+            false,
             false,
         )
         .unwrap_err()
@@ -81,6 +85,7 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
             PoolSelection::from_mempool_request(
                 &[proto::PoolType::PqTransparent as i32, 99],
                 pq_compact_support,
+                false,
             )
             .unwrap_err()
             .code(),
@@ -90,6 +95,7 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
             PoolSelection::from_mempool_request(
                 &[proto::PoolType::PqTransparent as i32, proto::PoolType::Invalid as i32],
                 pq_compact_support,
+                false,
             )
             .unwrap_err()
             .code(),
@@ -97,36 +103,45 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
         );
     }
 
-    // GetBlockRangeNullifiers strips TRANSPARENT and PQ_TRANSPARENT first, then defaults to all
-    // shielded pools when empty.
+    // GetBlockRangeNullifiers strips TRANSPARENT, PQ_TRANSPARENT, and IRONWOOD_OPAQUE_PAYLOADS
+    // first, then defaults to all shielded pools when empty.
     for pq_compact_support in [false, true] {
         for stripped_to_default in [
             vec![],
             vec![proto::PoolType::Transparent as i32],
             vec![proto::PoolType::PqTransparent as i32],
+            vec![proto::PoolType::IronwoodOpaquePayloads as i32],
             vec![proto::PoolType::Transparent as i32, proto::PoolType::PqTransparent as i32],
         ] {
-            let selection =
-                PoolSelection::from_range_request(&stripped_to_default, true, pq_compact_support)
-                    .unwrap();
+            let selection = PoolSelection::from_range_request(
+                &stripped_to_default,
+                true,
+                pq_compact_support,
+                false,
+            )
+            .unwrap();
             assert!(selection.is_all(), "{stripped_to_default:?}");
             assert!(!selection.transparent);
             assert!(!selection.pq_transparent);
+            assert!(!selection.ironwood_opaque_payloads);
         }
     }
     let orchard_nullifiers = PoolSelection::from_range_request(
         &[
             proto::PoolType::Transparent as i32,
             proto::PoolType::PqTransparent as i32,
+            proto::PoolType::IronwoodOpaquePayloads as i32,
             proto::PoolType::Orchard as i32,
         ],
         true,
+        false,
         false,
     )
     .unwrap();
     assert_eq!(
         orchard_nullifiers,
-        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap()
+        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false, false)
+            .unwrap()
     );
     for invalid in [0, 99] {
         assert_eq!(
@@ -134,11 +149,39 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
                 &[proto::PoolType::PqTransparent as i32, invalid],
                 true,
                 false,
+                false,
             )
             .unwrap_err()
             .code(),
             tonic::Code::InvalidArgument
         );
+    }
+
+    // Invalid pool types take precedence over UNIMPLEMENTED for IRONWOOD_OPAQUE_PAYLOADS.
+    for ironwood_join_split_payload_support in [false, true] {
+        for invalid in [0, 99] {
+            assert_eq!(
+                PoolSelection::from_mempool_request(
+                    &[proto::PoolType::IronwoodOpaquePayloads as i32, invalid],
+                    false,
+                    ironwood_join_split_payload_support,
+                )
+                .unwrap_err()
+                .code(),
+                tonic::Code::InvalidArgument
+            );
+            assert_eq!(
+                PoolSelection::from_range_request(
+                    &[proto::PoolType::IronwoodOpaquePayloads as i32, invalid],
+                    false,
+                    false,
+                    ironwood_join_split_payload_support,
+                )
+                .unwrap_err()
+                .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
     }
 }
 
@@ -157,7 +200,7 @@ fn encoded_projection_gives_the_bytes_of_the_decoded_projection() {
         for subset in 0..8 {
             let requested: Vec<_> =
                 (0..3).filter(|bit| subset & (1 << bit) != 0).map(|bit| pool_types[bit]).collect();
-            let pools = PoolSelection::from_mempool_request(&requested, false).unwrap();
+            let pools = PoolSelection::from_mempool_request(&requested, false, false).unwrap();
             for nullifiers in [false, true] {
                 let expected = project_block(record.to_proto(), pools, nullifiers).encode_to_vec();
                 let projected =
@@ -215,7 +258,7 @@ fn project_encoded_block_into_reuses_scratch_and_matches_decoded_projection() {
     for subset in 0..8 {
         let requested: Vec<_> =
             (0..3).filter(|bit| subset & (1 << bit) != 0).map(|bit| pool_types[bit]).collect();
-        let pools = PoolSelection::from_mempool_request(&requested, false).unwrap();
+        let pools = PoolSelection::from_mempool_request(&requested, false, false).unwrap();
         for nullifiers in [false, true] {
             let mut projector = WireProjector::new(pools, nullifiers);
             slab.clear();
@@ -244,7 +287,8 @@ fn encoded_projection_passthrough_fast_path_preserves_wire_semantics() {
     empty_zero.end_tree_sizes = TreeSizes::default();
     let empty_raw = empty_zero.to_proto().encode_to_vec();
     let orchard =
-        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap();
+        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false, false)
+            .unwrap();
     for nullifiers in [false, true] {
         let mut projector = WireProjector::new(orchard, nullifiers);
         out.clear();
@@ -266,7 +310,8 @@ fn encoded_projection_passthrough_fast_path_preserves_wire_semantics() {
     assert!(out.is_empty());
 
     let sapling =
-        PoolSelection::from_mempool_request(&[proto::PoolType::Sapling as i32], false).unwrap();
+        PoolSelection::from_mempool_request(&[proto::PoolType::Sapling as i32], false, false)
+            .unwrap();
     out.clear();
     assert!(!WireProjector::new(sapling, false).project_fields(&orchard_raw, &mut out).unwrap());
     assert_eq!(out, project_block(orchard_block.to_proto(), sapling, false).encode_to_vec());
@@ -306,6 +351,7 @@ fn upgrade_pre_ironwood_upgrades_only_sapling_orchard_below_activation() {
     let sapling_orchard = PoolSelection::from_mempool_request(
         &[proto::PoolType::Sapling as i32, proto::PoolType::Orchard as i32],
         false,
+        false,
     )
     .unwrap();
     assert!(!sapling_orchard.is_all());
@@ -334,7 +380,7 @@ fn upgrade_pre_ironwood_upgrades_only_sapling_orchard_below_activation() {
             true,
         ),
     ] {
-        let selection = PoolSelection::from_mempool_request(&pool_types, pq).unwrap();
+        let selection = PoolSelection::from_mempool_request(&pool_types, pq, false).unwrap();
         assert_eq!(selection.upgrade_pre_ironwood(false), selection, "{pool_types:?}");
         assert_eq!(selection.upgrade_pre_ironwood(true), selection, "{pool_types:?}");
     }
@@ -416,7 +462,8 @@ fn mempool_projection_prunes_the_pools_the_client_did_not_request() {
     let transactions = vec![entry(&sapling), entry(&orchard)];
 
     let pools =
-        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap();
+        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false, false)
+            .unwrap();
     let compact = compact_mempool_txs(&transactions, pools, &[]).unwrap();
 
     assert_eq!(compact.len(), 1);
@@ -426,7 +473,8 @@ fn mempool_projection_prunes_the_pools_the_client_did_not_request() {
     assert!(!compact[0].actions.is_empty());
 
     let pools =
-        PoolSelection::from_mempool_request(&[proto::PoolType::Ironwood as i32], false).unwrap();
+        PoolSelection::from_mempool_request(&[proto::PoolType::Ironwood as i32], false, false)
+            .unwrap();
     assert!(compact_mempool_txs(&transactions, pools, &[]).unwrap().is_empty());
 }
 
@@ -462,7 +510,7 @@ fn mempool_transparent_fields_are_opt_in_and_preserve_wire_values() {
         vec![proto::PoolType::Transparent as i32],
         vec![proto::PoolType::Transparent as i32, proto::PoolType::Orchard as i32],
     ] {
-        let pools = PoolSelection::from_mempool_request(&types, false).unwrap();
+        let pools = PoolSelection::from_mempool_request(&types, false, false).unwrap();
         let compact = compact_mempool_txs(&entries, pools, &[]).unwrap();
         let mut block = proto::CompactBlock { vtx: legacy.clone(), ..Default::default() };
         block.vtx[0].index = 1;
@@ -494,20 +542,24 @@ fn mempool_transparent_fields_are_opt_in_and_preserve_wire_values() {
     }
     for invalid in [0, 99] {
         assert_eq!(
-            PoolSelection::from_mempool_request(&[invalid], false).unwrap_err().code(),
+            PoolSelection::from_mempool_request(&[invalid], false, false).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
     }
     assert_eq!(
-        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], false)
+        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], false, false)
             .unwrap_err()
             .code(),
         tonic::Code::Unimplemented
     );
     assert_eq!(
-        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32, 99], false)
-            .unwrap_err()
-            .code(),
+        PoolSelection::from_mempool_request(
+            &[proto::PoolType::PqTransparent as i32, 99],
+            false,
+            false,
+        )
+        .unwrap_err()
+        .code(),
         tonic::Code::InvalidArgument
     );
 }
@@ -748,7 +800,7 @@ fn v7_pq_overlay_and_mempool_keep_outpoint_indices_and_pool_separation() {
     // Mempool projection with PQ_TRANSPARENT only, TRANSPARENT only, and both.
     let entries = [entry(&legacy_only), entry(&mixed)];
     let pq_pools =
-        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], true)
+        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], true, false)
             .unwrap();
     let pq_mempool = compact_mempool_txs(&entries, pq_pools, &[]).unwrap();
     assert_eq!(
@@ -765,6 +817,7 @@ fn v7_pq_overlay_and_mempool_keep_outpoint_indices_and_pool_separation() {
     let both_pools = PoolSelection::from_mempool_request(
         &[proto::PoolType::Transparent as i32, proto::PoolType::PqTransparent as i32],
         true,
+        false,
     )
     .unwrap();
     let both_mempool = compact_mempool_txs(&entries, both_pools, &[]).unwrap();
@@ -1031,9 +1084,11 @@ fn key_switch_record() -> CompactBlockRecord {
 fn key_switch_spends_are_visible_only_in_the_requested_pool() {
     let record = key_switch_record();
     let orchard =
-        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap();
+        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false, false)
+            .unwrap();
     let ironwood =
-        PoolSelection::from_mempool_request(&[proto::PoolType::Ironwood as i32], false).unwrap();
+        PoolSelection::from_mempool_request(&[proto::PoolType::Ironwood as i32], false, false)
+            .unwrap();
     for nullifiers in [false, true] {
         let block = project_block(record.to_proto(), orchard, nullifiers);
         assert_eq!(block.vtx.len(), 1);
@@ -1046,6 +1101,53 @@ fn key_switch_spends_are_visible_only_in_the_requested_pool() {
         assert_eq!(destination.vtx[0].ironwood_spend_nullifiers, [vec![7; 32], vec![8; 32]]);
         assert!(tx.ironwood_spend_nullifiers.is_empty());
     }
+}
+
+#[test]
+fn mempool_projects_variant_1_ironwood_opaque_payloads_and_excludes_suffixes() {
+    let wire = include_bytes!("../../../chain/src/parser/v7/fixtures/mixed-payment.bin");
+    let txid = transaction::Hash([0x42; 32]);
+    let entries = [(wire.to_vec(), txid)];
+    let expected_len = ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES;
+
+    // Default shielded request reports variant 1 without payloads.
+    let default = compact_mempool_txs(&entries, PoolSelection::ALL_SHIELDED, &[]).unwrap();
+    assert_eq!(default.len(), 1);
+    assert_eq!(default[0].ironwood_actions.len(), 7);
+    assert_eq!(default[0].ironwood_bundle_variant, 1);
+    assert!(default[0].ironwood_opaque_payloads.is_empty());
+
+    // Combined [IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS] returns actions and full-width payloads.
+    let combined_pools = PoolSelection::from_mempool_request(
+        &[proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32],
+        false,
+        true,
+    )
+    .unwrap();
+    let combined = compact_mempool_txs(&entries, combined_pools, &[]).unwrap();
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].ironwood_actions.len(), 7);
+    assert_eq!(combined[0].ironwood_bundle_variant, 1);
+    assert_eq!(combined[0].ironwood_opaque_payloads.len(), 7);
+    assert!(combined[0].ironwood_opaque_payloads.iter().all(|p| p.len() == expected_len));
+
+    // Payload-only request retains variant 1 with empty actions and full-width payloads.
+    let payload_only_pools = PoolSelection::from_mempool_request(
+        &[proto::PoolType::IronwoodOpaquePayloads as i32],
+        false,
+        true,
+    )
+    .unwrap();
+    let payload_only = compact_mempool_txs(&entries, payload_only_pools, &[]).unwrap();
+    assert_eq!(payload_only.len(), 1);
+    assert!(payload_only[0].ironwood_actions.is_empty());
+    assert_eq!(payload_only[0].ironwood_bundle_variant, 1);
+    assert_eq!(payload_only[0].ironwood_opaque_payloads, combined[0].ironwood_opaque_payloads);
+
+    // exclude_txid_suffixes applies before payload projection.
+    let excluded =
+        compact_mempool_txs(&entries, payload_only_pools, &[txid.0[28..32].to_vec()]).unwrap();
+    assert!(excluded.is_empty());
 }
 
 fn every_pool_record() -> CompactBlockRecord {
@@ -1068,6 +1170,7 @@ fn every_pool_record() -> CompactBlockRecord {
             }],
             orchard_actions: vec![action(11)],
             ironwood_actions: vec![action(12)],
+            ironwood_bundle_variant: 0,
         }],
         end_tree_sizes: TreeSizes { sapling: 13, orchard: 14, ironwood: 15 },
     }

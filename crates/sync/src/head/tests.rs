@@ -423,3 +423,81 @@ fn only_a_tip_change_makes_a_reconcile_span() {
     assert_eq!(reorg["replaced"], 2);
     assert!(reorg.get("otel.status_code").is_none());
 }
+
+#[test]
+fn incomplete_volatile_head_stays_incomplete_across_unchanged_tip_and_extension() {
+    tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open_index(dir.path());
+        let config = PipelineConfig::default();
+
+        // Seed durable blocks 0..=90 (PERSIST_DEPTH = 10 behind tip 100) with payload coverage through 90.
+        let mut source = Source((0..=100).map(raw_block).collect());
+        let (state, _, _, complete) =
+            sync_head_once_with_payloads(&index, &mut source, &[], &[], true, config)
+                .await
+                .unwrap();
+        assert!(complete);
+        let durable_h = state.durable_tip().unwrap().height;
+        assert_eq!(durable_h, 90);
+        assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), Some(durable_h));
+
+        // Build an incomplete volatile head over heights 91..=92 on top of durable 90.
+        let mut builder = OrderedBuilder::new(state, config.max_pending_bytes).unwrap();
+        for h in (durable_h + 1)..=(durable_h + 2) {
+            builder.push(ztreamer_chain::parser::parse_block(&raw_block(h)).unwrap()).unwrap();
+        }
+        let (volatile, volatile_payloads, _) =
+            builder.drain_records_with_payloads(durable_h + 2, config.max_batch_bytes).unwrap();
+        assert_eq!(volatile.len(), 2);
+
+        // (a) Unchanged-tip poll must preserve `current_complete = false` even though durable == 90.
+        let mut unchanged = TipOnly(BlockId::new(durable_h + 2, hash(durable_h + 2)));
+        let (_, retained_head, retained_payloads, still_complete) = sync_head_once_with_payloads(
+            &index,
+            &mut unchanged,
+            &volatile,
+            &volatile_payloads,
+            false,
+            config,
+        )
+        .await
+        .unwrap();
+        assert!(!still_complete);
+        assert_eq!(retained_head.len(), 2);
+
+        // (b) Extending to 95 keeps retained incomplete blocks 91..=92 volatile, so volatile remains incomplete.
+        let mut mid_source = Source((0..=(durable_h + 5)).map(raw_block).collect());
+        let (mid_state, mid_volatile, mid_payloads, mid_complete) = sync_head_once_with_payloads(
+            &index,
+            &mut mid_source,
+            &retained_head,
+            &retained_payloads,
+            still_complete,
+            config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mid_state.durable_tip().unwrap().height, durable_h);
+        assert!(!mid_complete);
+        assert_eq!(mid_volatile.len(), 5);
+
+        // (c) Extending from 95 -> 105 promotes retained incomplete blocks 91..=92 into durable 91..=95;
+        // durable watermark must remain at 90, while the new volatile tail 96..=105 is complete.
+        let mut extended = Source((0..=(durable_h + 15)).map(raw_block).collect());
+        let (next_state, next_volatile, _, next_complete) = sync_head_once_with_payloads(
+            &index,
+            &mut extended,
+            &mid_volatile,
+            &mid_payloads,
+            mid_complete,
+            config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_state.durable_tip().unwrap().height, durable_h + 5);
+        assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), Some(durable_h));
+        assert_eq!(next_volatile.len(), 10);
+        assert!(next_complete);
+    });
+}

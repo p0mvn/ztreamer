@@ -21,6 +21,7 @@ use ztreamer_sync::head::ServingSnapshot;
 mod address;
 mod blocks;
 mod cache;
+mod idle;
 mod mempool;
 mod recovery;
 mod tree;
@@ -28,6 +29,7 @@ pub(crate) mod work_limit;
 
 pub use address::{DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT, MAX_UTXO_RESPONSE_BYTES};
 pub use cache::{CacheConfig, DEFAULT_TREE_STATE_CACHE_ENTRIES, DEFAULT_TX_CACHE_BYTES};
+pub use mempool::DEFAULT_MEMPOOL_TX_STREAM_IDLE_TIMEOUT;
 pub use work_limit::{
     DEFAULT_MAX_CONCURRENT_ADDRESS, DEFAULT_MAX_CONCURRENT_ADDRESS_HISTORY,
     DEFAULT_MAX_CONCURRENT_MEMPOOL, DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS,
@@ -71,9 +73,11 @@ pub struct CompactService {
     subtree_roots: Arc<SubtreeRootCache>,
     mempool: Arc<MempoolCache>,
     address_stream_idle_timeout: Duration,
+    mempool_tx_stream_idle_timeout: Duration,
     utxo_max_response_bytes: usize,
     ping_enabled: bool,
     pq_compact_support: bool,
+    ironwood_payload_support: bool,
 }
 
 impl std::fmt::Debug for CompactService {
@@ -82,6 +86,7 @@ impl std::fmt::Debug for CompactService {
             .field("chain_name", &self.chain_name)
             .field("ping_enabled", &self.ping_enabled)
             .field("pq_compact_support", &self.pq_compact_support)
+            .field("ironwood_payload_support", &self.ironwood_payload_support)
             .finish_non_exhaustive()
     }
 }
@@ -119,9 +124,11 @@ impl CompactService {
             subtree_roots: Arc::default(),
             mempool,
             address_stream_idle_timeout: DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT,
+            mempool_tx_stream_idle_timeout: DEFAULT_MEMPOOL_TX_STREAM_IDLE_TIMEOUT,
             utxo_max_response_bytes: MAX_UTXO_RESPONSE_BYTES,
             ping_enabled: false,
             pq_compact_support: false,
+            ironwood_payload_support: false,
         }
     }
 
@@ -129,6 +136,12 @@ impl CompactService {
     /// `GetTaddressTransactions`, and `GetAddressUtxosStream`).
     pub const fn with_address_stream_idle_timeout(mut self, timeout: Duration) -> Self {
         self.address_stream_idle_timeout = timeout;
+        self
+    }
+
+    /// Sets the no-progress idle timeout for `GetMempoolTx` response streams.
+    pub const fn with_mempool_tx_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.mempool_tx_stream_idle_timeout = timeout;
         self
     }
 
@@ -159,6 +172,15 @@ impl CompactService {
     /// is set. Off by default.
     pub const fn with_pq_compact_support(mut self, enabled: bool) -> Self {
         self.pq_compact_support = enabled;
+        self
+    }
+
+    /// Serves `CompactTx.ironwoodOpaquePayloads` from the uncompressed `ironwood_payloads` LMDB
+    /// table or volatile head in `GetBlockRange` and `GetMempoolTx`, and sets
+    /// `LightdInfo.ironwoodJoinSplitPayloadSupport` when `enabled` is set and coverage is complete.
+    /// Off by default.
+    pub const fn with_ironwood_payload_support(mut self, enabled: bool) -> Self {
+        self.ironwood_payload_support = enabled;
         self
     }
 
@@ -276,8 +298,29 @@ impl CompactService {
             lightwallet_protocol_version: "v0.7.0".to_owned(),
             pq_transparent_support: self.backend.supports_pq_transparent(),
             pq_compact_support: self.pq_compact_support,
+            pq_shielded_support: true,
+            ironwood_join_split_payload_support: self
+                .effective_ironwood_payload_support(&self.snapshot()),
             ..Default::default()
         }
+    }
+
+    /// Returns `true` only when `ironwood_payload_support` is enabled AND both the durable index
+    /// and any volatile head blocks have verified complete `ironwood_payloads` coverage.
+    pub(crate) fn effective_ironwood_payload_support(&self, snapshot: &ServingSnapshot) -> bool {
+        if !self.ironwood_payload_support {
+            return false;
+        }
+        if let Some(tip) = snapshot.durable_tip {
+            let Ok(index_snapshot) = self.index.snapshot(snapshot.generation) else {
+                return false;
+            };
+            match index_snapshot.ironwood_payloads_through() {
+                Ok(Some(through)) if through >= tip.height => {}
+                _ => return false,
+            }
+        }
+        snapshot.volatile_head.is_empty() || snapshot.volatile_ironwood_payloads_complete
     }
 
     /// The first height on this network that can carry Ironwood actions, or `None` when NU6.3 is

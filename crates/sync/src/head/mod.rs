@@ -12,7 +12,9 @@ use crate::pipeline::PipelineConfig;
 use ztreamer_chain::{
     codec::CompactBlockRecord,
     parser::{CompactParseError, RawBlockParseError, parse_block},
-    types::{BlockAtHeightError, ParsedCompactBlock, RawBlockError, RawIndexBlock},
+    types::{
+        BlockAtHeightError, IronwoodBlockPayloads, ParsedCompactBlock, RawBlockError, RawIndexBlock,
+    },
 };
 use ztreamer_index::{
     index::{BlockId, Index, IndexError, IndexState, PERSIST_DEPTH, SEAL_DEPTH},
@@ -229,12 +231,28 @@ pub async fn sync_head_once(
     current_head: &[CompactBlockRecord],
     config: PipelineConfig,
 ) -> Result<(IndexState, Vec<CompactBlockRecord>), HeadSyncError> {
+    sync_head_once_with_payloads(index, source, current_head, &[], false, config)
+        .await
+        .map(|(state, head, _, _)| (state, head))
+}
+
+/// Same as [`sync_head_once`], carrying uncompressed `(4, 1)` Ironwood payloads for volatile
+/// head blocks and writing durable payloads atomically with the index.
+pub async fn sync_head_once_with_payloads(
+    index: &Index,
+    source: &mut impl CanonicalBlockSource,
+    current_head: &[CompactBlockRecord],
+    current_payloads: &[IronwoodBlockPayloads],
+    current_complete: bool,
+    config: PipelineConfig,
+) -> Result<(IndexState, Vec<CompactBlockRecord>, Vec<IronwoodBlockPayloads>, bool), HeadSyncError>
+{
     let state = index.state()?;
     let old_tip = current_head.last().map(|block| BlockId::new(block.height, block.hash));
     if let Some(old_tip) = old_tip
         && source.tip().await? == Some(old_tip)
     {
-        return Ok((state, current_head.to_vec()));
+        return Ok((state, current_head.to_vec(), current_payloads.to_vec(), current_complete));
     }
     let span = tracing::info_span!(
         "head.reconcile",
@@ -254,7 +272,16 @@ pub async fn sync_head_once(
                 result => result,
             },
             Some(old_tip) => {
-                replace_suffix(index, source, current_head, config, old_tip.height).await
+                replace_suffix(
+                    index,
+                    source,
+                    current_head,
+                    current_payloads,
+                    current_complete,
+                    config,
+                    old_tip.height,
+                )
+                .await
             }
         }
     };
@@ -272,9 +299,12 @@ async fn replace_suffix(
     index: &Index,
     source: &mut impl CanonicalBlockSource,
     current_head: &[CompactBlockRecord],
+    current_payloads: &[IronwoodBlockPayloads],
+    current_complete: bool,
     config: PipelineConfig,
     old_visible_tip: u32,
-) -> Result<(IndexState, Vec<CompactBlockRecord>), HeadSyncError> {
+) -> Result<(IndexState, Vec<CompactBlockRecord>, Vec<IronwoodBlockPayloads>, bool), HeadSyncError>
+{
     let mut state = index.state()?;
     let anchor_height = old_visible_tip.checked_sub(SEAL_DEPTH);
     let anchor_record = anchor_height
@@ -313,12 +343,17 @@ async fn replace_suffix(
     let ancestor_record = current_record(index, state, current_head, ancestor_height)?
         .ok_or(IndexError::Coverage { height: ancestor_height })?;
     // The records above the ancestor and through the common block do not change.
-    let mut canonical = (ancestor_height + 1..=common.height)
-        .map(|height| {
+    let mut canonical = Vec::new();
+    let mut canonical_payloads = Vec::new();
+    for height in ancestor_height + 1..=common.height {
+        canonical.push(
             current_record(index, state, current_head, height)?
-                .ok_or(IndexError::Coverage { height })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+                .ok_or(IndexError::Coverage { height })?,
+        );
+        if let Some(entries) = current_payloads_at(index, state, current_payloads, height)? {
+            canonical_payloads.push(IronwoodBlockPayloads { height, entries });
+        }
+    }
     // With no record above the ancestor, the ancestor is the common block.
     let common_record = canonical.last().unwrap_or(&ancestor_record);
     let base_state = state.with_durable_tip(common, common_record.end_tree_sizes);
@@ -326,7 +361,10 @@ async fn replace_suffix(
     for block in suffix.blocks.into_iter().filter(|block| block.height > common.height) {
         builder.push(block)?;
     }
-    canonical.extend(builder.drain_records(visible_tip, config.max_batch_bytes)?);
+    let (new_records, new_payloads, new_complete) =
+        builder.drain_records_with_payloads(visible_tip, config.max_batch_bytes)?;
+    canonical.extend(new_records);
+    canonical_payloads.extend(new_payloads);
 
     let new_durable_through = visible_tip.checked_sub(PERSIST_DEPTH);
     let durable_tip =
@@ -336,21 +374,39 @@ async fn replace_suffix(
         .filter(|block| block.height > ancestor_height && block.height <= durable_tip)
         .cloned()
         .collect::<Vec<_>>();
+    let replacement_payloads: Vec<_> = canonical_payloads
+        .iter()
+        .filter(|block| block.height > ancestor_height && block.height <= durable_tip)
+        .cloned()
+        .collect();
+    let retained_in_replacement = replacement.iter().any(|block| block.height <= common.height);
+    let new_in_replacement = replacement.iter().any(|block| block.height > common.height);
+    let replacement_complete =
+        (!retained_in_replacement || current_complete) && (!new_in_replacement || new_complete);
     let span = Span::current();
     span.record("to_height", visible_tip);
     span.record("ancestor_height", ancestor_height);
     span.record("replaced", replacement.len());
     if ancestor_height != old_durable_tip.height || !replacement.is_empty() {
-        state = index.replace_mutable_suffix(
+        state = index.replace_mutable_suffix_with_payloads(
             state.generation(),
             BlockId::new(ancestor_record.height, ancestor_record.hash),
             replacement,
+            &replacement_payloads,
+            replacement_complete,
             visible_tip.checked_sub(SEAL_DEPTH),
         )?;
     }
     let durable_tip = state.durable_tip().expect("a reorg replacement retains its ancestor").height;
-    let volatile = canonical.into_iter().filter(|block| block.height > durable_tip).collect();
-    Ok((state, volatile))
+    let volatile: Vec<_> =
+        canonical.into_iter().filter(|block| block.height > durable_tip).collect();
+    let volatile_payloads =
+        canonical_payloads.into_iter().filter(|block| block.height > durable_tip).collect();
+    let retained_in_volatile = volatile.iter().any(|block| block.height <= common.height);
+    let new_in_volatile = volatile.iter().any(|block| block.height > common.height);
+    let volatile_complete =
+        (!retained_in_volatile || current_complete) && (!new_in_volatile || new_complete);
+    Ok((state, volatile, volatile_payloads, volatile_complete))
 }
 
 /// Finds the common ancestor and atomically publishes a fully staged deep-reorg generation.
@@ -360,6 +416,21 @@ pub async fn recover_deep_reorg(
     current_head: &[CompactBlockRecord],
     config: PipelineConfig,
 ) -> Result<(IndexState, Vec<CompactBlockRecord>), HeadSyncError> {
+    recover_deep_reorg_with_payloads(index, source, current_head, &[], config)
+        .await
+        .map(|(state, head, _, _)| (state, head))
+}
+
+/// Same as [`recover_deep_reorg`], carrying uncompressed `(4, 1)` Ironwood payloads cleanly
+/// across deep reorg recovery.
+pub async fn recover_deep_reorg_with_payloads(
+    index: &Index,
+    source: &mut impl CanonicalBlockSource,
+    current_head: &[CompactBlockRecord],
+    _current_payloads: &[IronwoodBlockPayloads],
+    config: PipelineConfig,
+) -> Result<(IndexState, Vec<CompactBlockRecord>, Vec<IronwoodBlockPayloads>, bool), HeadSyncError>
+{
     let state = index.state()?;
     let old_visible_tip = current_head
         .last()
@@ -394,25 +465,35 @@ pub async fn recover_deep_reorg(
     for block in prepared {
         builder.push(block)?;
     }
-    let canonical = builder.drain_records(visible_tip, config.max_batch_bytes)?;
+    let (canonical, canonical_payloads, canonical_complete) =
+        builder.drain_records_with_payloads(visible_tip, config.max_batch_bytes)?;
 
     let durable_tip =
         visible_tip.checked_sub(PERSIST_DEPTH).map_or(matching, |height| height.max(matching));
     let replacement: Vec<_> =
         canonical.iter().filter(|block| block.height <= durable_tip).cloned().collect();
+    let replacement_payloads: Vec<_> =
+        canonical_payloads.iter().filter(|block| block.height <= durable_tip).cloned().collect();
     let span = Span::current();
     span.record("to_height", visible_tip);
     span.record("ancestor_height", matching);
     span.record("replaced", replacement.len());
-    let state = index.replace_deep_suffix(
+    let state = index.replace_deep_suffix_with_payloads(
         state.generation(),
         BlockId::new(common.height, common.hash),
         replacement,
+        &replacement_payloads,
+        canonical_complete,
         visible_tip.checked_sub(SEAL_DEPTH),
     )?;
     let durable_tip =
         state.durable_tip().expect("deep recovery retains its common ancestor").height;
-    Ok((state, canonical.into_iter().filter(|block| block.height > durable_tip).collect()))
+    Ok((
+        state,
+        canonical.into_iter().filter(|block| block.height > durable_tip).collect(),
+        canonical_payloads.into_iter().filter(|block| block.height > durable_tip).collect(),
+        canonical_complete,
+    ))
 }
 
 async fn sync_extension_once(
@@ -420,12 +501,13 @@ async fn sync_extension_once(
     source: &mut impl CanonicalBlockSource,
     mut state: IndexState,
     config: PipelineConfig,
-) -> Result<(IndexState, Vec<CompactBlockRecord>), HeadSyncError> {
+) -> Result<(IndexState, Vec<CompactBlockRecord>, Vec<IronwoodBlockPayloads>, bool), HeadSyncError>
+{
     let start = state.next_height().ok_or(IngestError::Overflow)?;
     let previous_hash = state.durable_tip().map_or(GENESIS_PREVIOUS_BLOCK_HASH, |tip| tip.hash);
     let prepared = poll_canonical_head(source, start, previous_hash, &[]).await?.blocks;
     let Some(visible_tip) = prepared.last().map(|block| block.height) else {
-        return Ok((state, Vec::new()));
+        return Ok((state, Vec::new(), Vec::new(), true));
     };
     let durable_through = visible_tip.checked_sub(PERSIST_DEPTH);
     let seal_through = visible_tip.checked_sub(SEAL_DEPTH);
@@ -440,8 +522,24 @@ async fn sync_extension_once(
         state = index.write(batch)?;
     }
 
-    let volatile = builder.drain_records(visible_tip, config.max_batch_bytes)?;
-    Ok((state, volatile))
+    let (volatile, volatile_payloads, volatile_complete) =
+        builder.drain_records_with_payloads(visible_tip, config.max_batch_bytes)?;
+    Ok((state, volatile, volatile_payloads, volatile_complete))
+}
+
+fn current_payloads_at(
+    index: &Index,
+    state: IndexState,
+    current_payloads: &[IronwoodBlockPayloads],
+    height: u32,
+) -> Result<Option<Vec<ztreamer_chain::types::IronwoodTxPayloads>>, IndexError> {
+    if state.durable_tip().is_some_and(|durable| height <= durable.height) {
+        return index.snapshot(state.generation())?.ironwood_payloads(height);
+    }
+    Ok(current_payloads
+        .binary_search_by_key(&height, |block| block.height)
+        .ok()
+        .map(|position| current_payloads[position].entries.clone()))
 }
 
 fn current_record(

@@ -1,4 +1,4 @@
-//! Independent idle timeout wrapper for transparent-address response streams.
+//! Independent idle timeout wrapper for response streams that hold a [`WorkPermit`].
 //!
 //! A stalled client that stops reading without closing HTTP/2 will never poll the stream again, so
 //! a poll-only deadline cannot reclaim its [`WorkPermit`]. [`idle_guarded_stream`] moves the inner
@@ -17,11 +17,7 @@ use tokio_stream::{Stream, StreamExt as _};
 use tonic::Status;
 use tracing::Instrument as _;
 
-use super::super::{RpcStream, work_limit::WorkPermit};
-
-/// Default no-progress idle timeout for transparent-address response streams (`GetTaddressTxids`,
-/// `GetTaddressTransactions`, and `GetAddressUtxosStream`).
-pub const DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+use super::{RpcStream, work_limit::WorkPermit};
 
 /// Wraps `stream` so `permit` is held until `stream` completes, the consumer drops the returned
 /// stream, or no poll progress occurs for `idle_timeout` (even if never polled). Items are pulled
@@ -30,12 +26,13 @@ pub(crate) fn idle_guarded_stream<T, S>(
     stream: S,
     permit: WorkPermit,
     idle_timeout: Duration,
+    timeout_message: &'static str,
 ) -> RpcStream<T>
 where
     T: Send + 'static,
     S: Stream<Item = Result<T, Status>> + Send + 'static,
 {
-    spawn_guarded(stream, permit, idle_timeout, false)
+    spawn_guarded(stream, permit, idle_timeout, timeout_message, false)
 }
 
 /// Like [`idle_guarded_stream`], but starts fetching the first item immediately so dropping the
@@ -45,18 +42,20 @@ pub(crate) fn eager_idle_guarded_stream<T, S>(
     stream: S,
     permit: WorkPermit,
     idle_timeout: Duration,
+    timeout_message: &'static str,
 ) -> RpcStream<T>
 where
     T: Send + 'static,
     S: Stream<Item = Result<T, Status>> + Send + 'static,
 {
-    spawn_guarded(stream, permit, idle_timeout, true)
+    spawn_guarded(stream, permit, idle_timeout, timeout_message, true)
 }
 
 fn spawn_guarded<T, S>(
     stream: S,
     permit: WorkPermit,
     idle_timeout: Duration,
+    timeout_message: &'static str,
     prefetch_first: bool,
 ) -> RpcStream<T>
 where
@@ -88,9 +87,7 @@ where
                 Ok(Some(())) => {}
                 Ok(None) => return,
                 Err(_elapsed) => {
-                    let _ = item_tx.try_send(Err(Status::deadline_exceeded(
-                        "address stream timed out waiting for client progress",
-                    )));
+                    let _ = item_tx.try_send(Err(Status::deadline_exceeded(timeout_message)));
                     return;
                 }
             }

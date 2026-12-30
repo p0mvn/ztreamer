@@ -3,7 +3,7 @@
 
 mod cache;
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -14,7 +14,15 @@ use ztreamer_protocol::proto;
 
 pub(crate) use self::cache::MempoolCache;
 use self::cache::MempoolSnapshot;
-use super::{CompactService, RpcStream, ensure_tip_ready, work_limit::WorkClass};
+use super::{
+    CompactService, RpcStream, ensure_tip_ready, idle::idle_guarded_stream, work_limit::WorkClass,
+};
+
+/// Default no-progress idle timeout for `GetMempoolTx` response streams.
+pub const DEFAULT_MEMPOOL_TX_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const MEMPOOL_STREAM_IDLE_TIMEOUT_MESSAGE: &str =
+    "mempool stream timed out waiting for client progress";
 use crate::project::{PoolSelection, compact_mempool_tx_slices};
 
 /// The largest raw transaction that `SendTransaction` takes, in bytes.
@@ -127,23 +135,34 @@ impl CompactService {
         &self,
         request: proto::GetMempoolTxRequest,
     ) -> Result<RpcStream<proto::CompactTx>, Status> {
-        let pools =
-            PoolSelection::from_mempool_request(&request.pool_types, self.pq_compact_support)?;
+        let pools = PoolSelection::from_mempool_request(
+            &request.pool_types,
+            self.pq_compact_support,
+            self.effective_ironwood_payload_support(&self.snapshot()),
+        )?;
         let permit = self.work_limit(WorkClass::Mempool).admit().await?;
         let snapshot = self.mempool.snapshot().await?;
         if snapshot.transactions.is_empty() {
             return Ok(Box::pin(tokio_stream::iter(std::iter::empty())));
         }
-        // Move the permit into the blocking conversion so cancelled requests keep their slot until
-        // compaction exits, and release it once the response is materialized so slow readers
-        // cannot pin mempool permits via HTTP/2 backpressure.
+        // Keep the permit across blocking conversion (even if this future is cancelled) and hold
+        // it for the returned stream so concurrent materialized mempool responses stay bounded,
+        // while the idle timeout reclaims slots from stalled clients.
         let compact = permit
-            .into_spawn_blocking(move || {
+            .spawn_blocking(move || {
                 mempool_compact(&snapshot, pools, &request.exclude_txid_suffixes)
             })
             .await
             .map_err(|error| Status::internal(format!("mempool conversion failed: {error}")))??;
-        Ok(Box::pin(tokio_stream::iter(compact.into_iter().map(Ok))))
+        if compact.is_empty() {
+            return Ok(Box::pin(tokio_stream::iter(std::iter::empty())));
+        }
+        Ok(idle_guarded_stream(
+            tokio_stream::iter(compact.into_iter().map(Ok)),
+            permit,
+            self.mempool_tx_stream_idle_timeout,
+            MEMPOOL_STREAM_IDLE_TIMEOUT_MESSAGE,
+        ))
     }
 }
 

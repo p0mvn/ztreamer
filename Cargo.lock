@@ -5006,6 +5006,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zakura-chain",
+ "zakura-orchard",
  "zakura-pasta-curves",
  "zakura-primitives",
  "zakura-test",

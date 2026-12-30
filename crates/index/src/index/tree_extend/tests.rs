@@ -303,6 +303,7 @@ fn concurrent_three_pool_hash_matches_single_thread_subtrees_and_error_order() {
             sapling_outputs: vec![sapling_out],
             orchard_actions: vec![orchard_act],
             ironwood_actions: vec![orchard_act],
+            ironwood_bundle_variant: 0,
         }],
     );
     completing.end_tree_sizes = start_sizes.checked_add(completing.additions()).unwrap();
@@ -408,6 +409,7 @@ fn concurrent_hash_handles_empty_middle_pool_and_ironwood_only() {
                     sapling_outputs: vec![sapling_out; 100],
                     orchard_actions: Vec::new(),
                     ironwood_actions: vec![orchard_act; 100],
+                    ironwood_bundle_variant: 0,
                 }],
             );
             sizes = sizes.checked_add(block.additions()).unwrap();
@@ -448,6 +450,7 @@ fn concurrent_hash_handles_empty_middle_pool_and_ironwood_only() {
                     sapling_outputs: Vec::new(),
                     orchard_actions: Vec::new(),
                     ironwood_actions: vec![orchard_act; 100],
+                    ironwood_bundle_variant: 0,
                 }],
             );
             sizes = sizes.checked_add(block.additions()).unwrap();
@@ -498,6 +501,7 @@ fn tree_frontiers_rejects_noncanonical_and_malformed_rows_per_pool() {
                 sapling_outputs: vec![sapling_out; count],
                 orchard_actions: vec![orchard_act; count],
                 ironwood_actions: vec![orchard_act; count],
+                ironwood_bundle_variant: 0,
             }]
         };
         let mut blk = record(height, txs);

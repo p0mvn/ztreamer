@@ -162,6 +162,12 @@ struct DaemonArgs {
     #[arg(long)]
     pq_compact_support: bool,
 
+    /// Serve CompactTx.ironwoodOpaquePayloads from the uncompressed ironwood_payloads LMDB table
+    /// or volatile head in GetBlockRange and GetMempoolTx, and report
+    /// LightdInfo.ironwoodJoinSplitPayloadSupport = true. Requires --remote-rpc; off by default.
+    #[arg(long, requires = "remote_rpc")]
+    ironwood_payload_support: bool,
+
     /// Exit after historical indexing instead of starting servers and the head follower.
     #[arg(long)]
     index_only: bool,
@@ -231,6 +237,7 @@ impl TryFrom<DaemonArgs> for DaemonConfig {
             metrics_listen: args.metrics_listen,
             ping_very_insecure: args.ping_very_insecure,
             pq_compact_support: args.pq_compact_support,
+            ironwood_payload_support: args.ironwood_payload_support,
             limits: GrpcLimits {
                 max_concurrent_streams: NonZeroU32::new(args.grpc_max_concurrent_streams),
                 work: WorkLimits::default()
@@ -483,6 +490,26 @@ mod tests {
             DaemonConfig::try_from(Cli::parse_from(["ztreamerd", "--pq-compact-support"]).daemon)
                 .unwrap();
         assert!(enabled.servers.pq_compact_support);
+    }
+
+    #[test]
+    fn ironwood_payload_support_flag_is_opt_in() {
+        let default = DaemonConfig::try_from(Cli::parse_from(["ztreamerd"]).daemon).unwrap();
+        assert!(!default.servers.ironwood_payload_support);
+
+        assert!(Cli::try_parse_from(["ztreamerd", "--ironwood-payload-support"]).is_err());
+
+        let enabled = DaemonConfig::try_from(
+            Cli::parse_from([
+                "ztreamerd",
+                "--remote-rpc",
+                "http://127.0.0.1:8232",
+                "--ironwood-payload-support",
+            ])
+            .daemon,
+        )
+        .unwrap();
+        assert!(enabled.servers.ironwood_payload_support);
     }
 
     #[test]

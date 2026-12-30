@@ -56,6 +56,7 @@ fn peak_range() -> (ManifestEntry, Vec<u8>) {
                 sapling_outputs: outputs,
                 orchard_actions: Vec::new(),
                 ironwood_actions: Vec::new(),
+                ironwood_bundle_variant: 0,
             };
             let mut record = record(height, vec![transaction]);
             record.end_tree_sizes =

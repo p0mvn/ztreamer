@@ -71,6 +71,7 @@ impl BenchRange {
                     sapling_outputs,
                     orchard_actions: Vec::new(),
                     ironwood_actions: Vec::new(),
+                    ironwood_bundle_variant: 0,
                 };
                 let mut record = record(height, vec![transaction]);
                 record.end_tree_sizes =

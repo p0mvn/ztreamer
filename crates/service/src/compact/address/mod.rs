@@ -1,9 +1,8 @@
 //! Transparent address requests: transaction lookups, balances, and UTXOs.
 
 mod history;
-mod idle;
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
 use futures_util::stream;
 use prost::Message as _;
@@ -12,12 +11,18 @@ use zakura_chain::block;
 use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, TransparentAddress};
 use ztreamer_protocol::proto;
 
-pub use self::idle::DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT;
-use self::idle::{eager_idle_guarded_stream, idle_guarded_stream};
 use super::{
     CompactService, RpcStream,
+    idle::{eager_idle_guarded_stream, idle_guarded_stream},
     work_limit::{WorkClass, WorkPermit},
 };
+
+/// Default no-progress idle timeout for transparent-address response streams (`GetTaddressTxids`,
+/// `GetTaddressTransactions`, and `GetAddressUtxosStream`).
+pub const DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const ADDRESS_STREAM_IDLE_TIMEOUT_MESSAGE: &str =
+    "address stream timed out waiting for client progress";
 
 const MAX_UTXO_ADDRESSES: usize = 1_000;
 
@@ -52,7 +57,12 @@ impl CompactService {
             let start =
                 raw_start.ok_or_else(|| Status::invalid_argument("range.start is required"))?;
             let stream = history::pq_history(self.backend.clone(), address, start, raw_end).await?;
-            return Ok(idle_guarded_stream(stream, permit, idle_timeout));
+            return Ok(idle_guarded_stream(
+                stream,
+                permit,
+                idle_timeout,
+                ADDRESS_STREAM_IDLE_TIMEOUT_MESSAGE,
+            ));
         }
         let tip = self.zakura_tip().await?;
         let mut start = raw_start.map_or(0, |height| height.min(tip));
@@ -83,7 +93,12 @@ impl CompactService {
                 }
             },
         );
-        Ok(eager_idle_guarded_stream(inner, permit, idle_timeout))
+        Ok(eager_idle_guarded_stream(
+            inner,
+            permit,
+            idle_timeout,
+            ADDRESS_STREAM_IDLE_TIMEOUT_MESSAGE,
+        ))
     }
 
     pub(crate) async fn taddress_balance(
@@ -145,7 +160,12 @@ impl CompactService {
             }
             Some(Ok(reply))
         }));
-        Ok(idle_guarded_stream(inner, permit, self.address_stream_idle_timeout))
+        Ok(idle_guarded_stream(
+            inner,
+            permit,
+            self.address_stream_idle_timeout,
+            ADDRESS_STREAM_IDLE_TIMEOUT_MESSAGE,
+        ))
     }
 
     async fn fetch_filtered_utxos(

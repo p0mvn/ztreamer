@@ -32,7 +32,8 @@ use super::{
     work_limit::{WorkClass, WorkPermit},
 };
 use crate::project::{
-    PoolSelection, TransparentOverlay, WireProjector, add_transparent_txs, project_block,
+    PoolSelection, TransparentOverlay, WireProjector, add_transparent_txs,
+    attach_ironwood_payloads, project_block,
 };
 
 impl CompactService {
@@ -49,9 +50,14 @@ impl CompactService {
         let key = BlockKey::try_from(request)?;
         let permit = self.work_limit(WorkClass::UnaryBlock).admit().await?;
         let (record, full) = self.block_as::<ProtobufBlockRecord>(key, &permit).await?;
-        let block = project_block(record.0, PoolSelection::ALL_SHIELDED, nullifiers);
+        let mut block = project_block(record.0, PoolSelection::ALL_SHIELDED, nullifiers);
         if nullifiers {
             return Ok(block);
+        }
+        if !self.effective_ironwood_payload_support(&self.snapshot()) {
+            for tx in &mut block.vtx {
+                tx.ironwood_bundle_variant = 0;
+            }
         }
         let overlay =
             TransparentOverlay { legacy: true, pq: self.pq_compact_active_at(block.height as u32) };
@@ -118,9 +124,10 @@ impl CompactService {
             &request.get_ref().pool_types,
             nullifiers,
             self.pq_compact_support,
+            self.effective_ironwood_payload_support(&self.snapshot()),
         )?;
         let (start, end) = range_heights(request.get_ref())?;
-        if self.range_needs_full_blocks(pools, start, end) {
+        if self.range_needs_full_blocks(pools, start, end) || pools.ironwood_opaque_payloads {
             return Ok(EncodedRangeFrames::Fallback(request));
         }
         let pools = if nullifiers {
@@ -144,9 +151,10 @@ impl CompactService {
             &request.pool_types,
             nullifiers,
             self.pq_compact_support,
+            self.effective_ironwood_payload_support(&self.snapshot()),
         )?;
         let (start, end) = range_heights(&request)?;
-        if self.range_needs_full_blocks(pools, start, end) {
+        if self.range_needs_full_blocks(pools, start, end) || pools.ironwood_opaque_payloads {
             return Ok(Box::pin(
                 self.range(request, nullifiers).await?.map(|block| block.map(Into::into)),
             ));
@@ -175,13 +183,17 @@ impl CompactService {
             &request.pool_types,
             nullifiers,
             self.pq_compact_support,
+            self.effective_ironwood_payload_support(&self.snapshot()),
         )?;
         let (start, end) = range_heights(&request)?;
-        let (blocks, permit) = self
-            .range_as(request, move |record: ProtobufBlockRecord| {
+        let (blocks, permit) = if pools.ironwood_opaque_payloads && !nullifiers {
+            self.range_with_ironwood_payloads(request, pools).await?
+        } else {
+            self.range_as(request, move |record: ProtobufBlockRecord| {
                 Ok(project_block(record.0, pools, nullifiers))
             })
-            .await?;
+            .await?
+        };
         if !self.range_needs_full_blocks(pools, start, end) {
             return Ok(blocks);
         }
@@ -353,6 +365,132 @@ impl CompactService {
                 }
             })));
         Ok(stream)
+    }
+
+    async fn range_with_ironwood_payloads(
+        &self,
+        request: proto::BlockRange,
+        pools: PoolSelection,
+    ) -> Result<(RpcStream<proto::CompactBlock>, WorkPermit), Status> {
+        let AdmittedRange { start, end, snapshot, permit } = self.admit_range(&request).await?;
+        let stream_permit = permit.clone();
+        let index = Arc::clone(&self.index);
+        let mut cursor = RangeCursor::new(start, end, snapshot.durable_tip.map(|tip| tip.height));
+        let mut blocks = Vec::<proto::CompactBlock>::new().into_iter();
+        let stream: RpcStream<proto::CompactBlock> =
+            Box::pin(tokio_stream::iter(std::iter::from_fn(move || {
+                loop {
+                    let _ = &stream_permit;
+                    if let Some(block) = blocks.next() {
+                        let hash = block::Hash(
+                            block.hash.as_slice().try_into().expect("decoded hash is 32 bytes"),
+                        );
+                        let prev = block::Hash(
+                            block
+                                .prev_hash
+                                .as_slice()
+                                .try_into()
+                                .expect("decoded prev_hash is 32 bytes"),
+                        );
+                        cursor.record_last(hash, prev);
+                        return Some(Ok(block));
+                    }
+                    let (height, chunk_end, durable) = cursor.next_chunk()?;
+                    let mut chunk = Vec::with_capacity(64);
+                    let mut status_failure: Option<Status> = None;
+                    let result = if durable {
+                        index.latest().and_then(|index_snapshot| {
+                            let required_through = height.max(chunk_end);
+                            if index_snapshot
+                                .ironwood_payloads_through()?
+                                .is_none_or(|through| through < required_through)
+                            {
+                                return Err(IndexError::Coverage { height: required_through });
+                            }
+                            let mut err = None;
+                            index_snapshot.read_blocks(
+                                height,
+                                chunk_end,
+                                |record: ProtobufBlockRecord| {
+                                    let mut block = record.0;
+                                    match index_snapshot.ironwood_payloads(block.height as u32) {
+                                        Ok(payloads) => {
+                                            if let Err(status) = attach_ironwood_payloads(
+                                                &mut block,
+                                                payloads.as_deref().unwrap_or(&[]),
+                                            ) {
+                                                status_failure = Some(status);
+                                                return false;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            err = Some(error);
+                                            return false;
+                                        }
+                                    }
+                                    let mut projected = project_block(block, pools, false);
+                                    projected.ironwood_opaque_payloads_included = true;
+                                    chunk.push(projected);
+                                    true
+                                },
+                            )?;
+                            if let Some(error) = err {
+                                return Err(error);
+                            }
+                            Ok(())
+                        })
+                    } else {
+                        if !snapshot.volatile_ironwood_payloads_complete {
+                            return Some(Err(Status::unavailable(
+                                "volatile head lacks complete ironwood opaque payload coverage",
+                            )));
+                        }
+                        let ascending = cursor.ascending();
+                        (0..=height.abs_diff(chunk_end)).try_for_each(|offset| {
+                            let height = if ascending { height + offset } else { height - offset };
+                            let record =
+                                snapshot.volatile(height).ok_or(IndexError::Coverage { height })?;
+                            let mut block = record.to_proto();
+                            let payloads =
+                                snapshot.volatile_ironwood_payloads(height).unwrap_or(&[]);
+                            if let Err(status) = attach_ironwood_payloads(&mut block, payloads) {
+                                status_failure = Some(status);
+                                return Ok(());
+                            }
+                            let mut projected = project_block(block, pools, false);
+                            projected.ironwood_opaque_payloads_included = true;
+                            chunk.push(projected);
+                            Ok(())
+                        })
+                    };
+                    if let Some(status) = status_failure {
+                        return Some(Err(status));
+                    }
+                    if let Err(error) = result {
+                        return Some(Err(cursor.map_read_error(error, durable)));
+                    }
+                    if let Some(first) = chunk.first() {
+                        let first_hash = block::Hash(
+                            first.hash.as_slice().try_into().expect("decoded hash is 32 bytes"),
+                        );
+                        let first_prev = block::Hash(
+                            first
+                                .prev_hash
+                                .as_slice()
+                                .try_into()
+                                .expect("decoded prev_hash is 32 bytes"),
+                        );
+                        if let Err(status) =
+                            cursor.check_continuity(first.height as u32, first_hash, first_prev)
+                        {
+                            return Some(Err(status));
+                        }
+                    }
+                    cursor.advance(chunk_end);
+                    blocks = chunk.into_iter();
+                }
+            })));
+        Ok((stream, permit))
     }
 
     async fn range_as<T: StoredBlock + Send + 'static, B: Send + 'static>(

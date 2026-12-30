@@ -71,6 +71,8 @@ pub fn parsed(record: CompactBlockRecord) -> ParsedCompactBlock {
         orchard_additions: additions.orchard,
         ironwood_additions: additions.ironwood,
         transactions: record.transactions,
+        ironwood_payloads: Vec::new(),
+        ironwood_payloads_complete: true,
     }
 }
 

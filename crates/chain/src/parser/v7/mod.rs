@@ -21,7 +21,10 @@ mod pq_shielded;
 
 use crate::{
     Digest,
-    types::{CompactSaplingOutput, CompactShieldedAction, CompactTransaction, v7_compact_fee},
+    types::{
+        CompactSaplingOutput, CompactShieldedAction, CompactTransaction, IronwoodTxPayloads,
+        v7_compact_fee,
+    },
 };
 
 use super::{MAX_TRANSACTION_BYTES, TransactionParseError, reader::Reader};
@@ -55,7 +58,7 @@ pub(crate) fn parse_v7_bundles(
     reader: &mut Reader<'_>,
     start: usize,
     compact: &mut CompactTransaction,
-) -> Result<(), TransactionParseError> {
+) -> Result<Option<IronwoodTxPayloads>, TransactionParseError> {
     let (deltas, fee_delta) = read_delta_map(reader)?;
     let effects = read_bundle_map(reader)?;
     let auths = read_bundle_map(reader)?;
@@ -103,7 +106,7 @@ pub(crate) fn parse_v7_bundles(
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
 fn read_bundle_id(reader: &mut Reader<'_>) -> Result<BundleId, TransactionParseError> {

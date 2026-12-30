@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use ztreamer_chain::{codec::CompactBlockRecord, types::ParsedCompactBlock};
+use ztreamer_chain::types::ParsedCompactBlock;
 use ztreamer_index::ingest::IngestError;
 
 use super::PipelineError;
@@ -52,7 +52,7 @@ struct ReadAheadBudget {
 }
 
 struct BudgetState {
-    /// The estimated encoded bytes ([`CompactBlockRecord::encoded_size_bound`]) of the blocks
+    /// The combined ingest byte bound ([`ParsedCompactBlock::ingest_size_bound`]) of the blocks
     /// that workers reserved and that the coordinator did not put in a batch yet. This includes
     /// a block that a worker reserved but did not give to the channel yet.
     reserved_bytes: usize,
@@ -138,8 +138,7 @@ impl ReadAheadSender {
     /// Reserves the block's bytes, then gives the block to the coordinator. The budget lock is
     /// not held during the send.
     fn send(&self, block: ParsedCompactBlock) -> Result<(), PipelineError> {
-        let bytes = CompactBlockRecord::encoded_size_bound(&block.transactions)
-            .map_err(IngestError::from)?;
+        let bytes = block.ingest_size_bound().map_err(IngestError::from)?;
         self.budget.reserve(u64::from(block.height), bytes)?;
         self.tx.send(block).map_err(|_| PipelineError::Worker)
     }

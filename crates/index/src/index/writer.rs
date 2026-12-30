@@ -16,8 +16,9 @@ use super::{
     tree_tables::pool_size,
 };
 use crate::metrics::{WriteStage, WriteTimer, record_durable_height};
-use ztreamer_chain::codec::{
-    CompactBlockRecord, RANGE_FORMAT_VERSION, TreeSizes, encode_range_from_bytes,
+use ztreamer_chain::{
+    codec::{CompactBlockRecord, RANGE_FORMAT_VERSION, TreeSizes, encode_range_from_bytes},
+    types::IronwoodBlockPayloads,
 };
 use ztreamer_snapshot::pool::Pool;
 
@@ -88,12 +89,20 @@ impl<'env> IndexWriter<'env> {
     /// Writes a batch with encoded records, packs the newly sealed ranges, and commits. Refuses
     /// a batch that does not continue the tip.
     pub(crate) fn append(mut self, batch: EncodedBatch) -> Result<IndexState, IndexError> {
-        let EncodedBatch { base_generation, seal_through, blocks, end_tree_sizes } = batch;
+        let EncodedBatch {
+            base_generation,
+            seal_through,
+            blocks,
+            end_tree_sizes,
+            ironwood_payloads,
+            ironwood_payloads_complete,
+        } = batch;
         let state = self.state();
+        let old_tip = state.durable_tip;
         let first = blocks.first().expect("builders never emit empty batches");
         let expected_height = state.next_height().ok_or(IndexError::Overflow)?;
         if first.height != expected_height
-            || state.durable_tip.is_some_and(|tip| first.previous_hash != tip.hash)
+            || old_tip.is_some_and(|tip| first.previous_hash != tip.hash)
         {
             return Err(IndexError::StaleBatch { batch_generation: base_generation });
         }
@@ -101,19 +110,31 @@ impl<'env> IndexWriter<'env> {
         self.start_timer();
         self.put_hashes(&blocks)?;
         let last = blocks.last().expect("the batch is non-empty");
+        let last_height = last.height;
         self.set_tip(BlockId::new(last.height, last.hash), end_tree_sizes);
         let mut blocks = blocks.into_iter().peekable();
         self.seal_ranges(seal_through, &mut blocks)?;
         self.put_mutable_blocks(blocks)?;
+        self.put_ironwood_payloads(&ironwood_payloads)?;
+        if ironwood_payloads_complete {
+            let old_through = self.tables.metadata.get_ironwood_payloads_through(&self.txn)?;
+            if old_tip.is_none() || old_through == old_tip.map(|tip| tip.height) {
+                self.tables
+                    .metadata
+                    .put_ironwood_payloads_through(&mut self.txn, Some(last_height))?;
+            }
+        }
         self.commit()
     }
 
     /// Replaces every mutable block after `ancestor` with `records`, seals the complete ranges,
-    /// and commits.
+    /// updates `ironwood_payloads`, and commits.
     pub(crate) fn replace_mutable_suffix(
         mut self,
         ancestor: BlockId,
         records: Vec<CompactBlockRecord>,
+        ironwood_payloads: &[IronwoodBlockPayloads],
+        ironwood_payloads_complete: bool,
         seal_through: Option<u32>,
     ) -> Result<IndexState, IndexError> {
         let state = self.state();
@@ -142,22 +163,36 @@ impl<'env> IndexWriter<'env> {
         }
         self.truncate_trees(ancestor.height, ancestor_record.end_tree_sizes)?;
         (delete_start..=old_tip.height).try_for_each(|height| self.delete_mutable_block(height))?;
+        self.tables.ironwood_payloads.delete_above(&mut self.txn, ancestor.height)?;
         records.iter().try_for_each(|record| self.put_block(record))?;
+        self.put_ironwood_payloads(ironwood_payloads)?;
 
         let (tip, tree_sizes) =
             records.last().map_or((ancestor, ancestor_record.end_tree_sizes), |record| {
                 (BlockId::new(record.height, record.hash), record.end_tree_sizes)
             });
+        let old_through = self.tables.metadata.get_ironwood_payloads_through(&self.txn)?;
+        let new_through = if ironwood_payloads_complete
+            && old_through.is_some_and(|through| through >= ancestor.height)
+        {
+            Some(tip.height)
+        } else {
+            old_through.map(|through| through.min(ancestor.height))
+        };
+        self.tables.metadata.put_ironwood_payloads_through(&mut self.txn, new_through)?;
         self.set_tip(tip, tree_sizes);
         self.seal_ranges(seal_through, &mut Vec::new().into_iter().peekable())?;
         self.commit()
     }
 
-    /// Rebuilds every physical range that a deep reorg touches, and commits.
+    /// Rebuilds every physical range that a deep reorg touches, updates `ironwood_payloads`, and
+    /// commits.
     pub(crate) fn replace_deep_suffix(
         mut self,
         common_ancestor: BlockId,
         replacement: Vec<CompactBlockRecord>,
+        ironwood_payloads: &[IronwoodBlockPayloads],
+        ironwood_payloads_complete: bool,
         seal_through: Option<u32>,
     ) -> Result<IndexState, IndexError> {
         let old_tip = self.state().durable_tip.ok_or(IndexError::Metadata)?;
@@ -187,9 +222,20 @@ impl<'env> IndexWriter<'env> {
         // Do all deletes before the first put: `canonical` shares its prefix hashes
         // with `old_records`.
         old_records.iter().try_for_each(|record| self.delete_block(record))?;
+        self.tables.ironwood_payloads.delete_above(&mut self.txn, common_ancestor.height)?;
         self.delete_ranges_from(affected_start)?;
         canonical.iter().try_for_each(|record| self.put_block(record))?;
+        self.put_ironwood_payloads(ironwood_payloads)?;
         let tip = canonical.last().unwrap_or(&common);
+        let old_through = self.tables.metadata.get_ironwood_payloads_through(&self.txn)?;
+        let new_through = if ironwood_payloads_complete
+            && old_through.is_some_and(|through| through >= common_ancestor.height)
+        {
+            Some(tip.height)
+        } else {
+            old_through.map(|through| through.min(common_ancestor.height))
+        };
+        self.tables.metadata.put_ironwood_payloads_through(&mut self.txn, new_through)?;
         self.set_tip(BlockId::new(tip.height, tip.hash), tip.end_tree_sizes);
         self.seal_ranges(seal_through, &mut Vec::new().into_iter().peekable())?;
         self.commit()
@@ -290,6 +336,17 @@ impl<'env> IndexWriter<'env> {
             wrote = true;
         }
         self.with_timer(|timer| timer.lap_if(wrote, WriteStage::MutablePut));
+        Ok(())
+    }
+
+    /// Writes uncompressed `(4, 1)` Ironwood opaque payload rows for blocks that carry them.
+    pub(crate) fn put_ironwood_payloads(
+        &mut self,
+        payloads: &[IronwoodBlockPayloads],
+    ) -> Result<(), IndexError> {
+        for block in payloads {
+            self.tables.ironwood_payloads.put(&mut self.txn, block.height, &block.entries)?;
+        }
         Ok(())
     }
 

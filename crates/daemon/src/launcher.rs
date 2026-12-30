@@ -164,6 +164,10 @@ impl Launcher {
         )
         .with_ping_enabled(self.config.servers.ping_very_insecure)
         .with_pq_compact_support(self.config.servers.pq_compact_support)
+        .with_ironwood_payload_support(
+            self.config.servers.ironwood_payload_support
+                && matches!(self.config.mode, crate::Mode::Remote(_)),
+        )
         .with_work_limits(self.config.servers.limits.work)
         .with_cache_config(self.config.servers.caches)
         .with_node_version(version);

@@ -654,6 +654,7 @@ fn reference(transaction: &Transaction, index: u64) -> CompactTransaction {
         sapling_outputs,
         orchard_actions: transaction.orchard_actions().map(action).collect(),
         ironwood_actions: transaction.ironwood_actions().map(action).collect(),
+        ironwood_bundle_variant: 0,
     }
 }
 
@@ -726,7 +727,15 @@ fn single_pass_raw_and_zakura_parsers_match_reference_across_versions() {
         );
 
         let direct = parse_zakura_block(&decoded, height).unwrap();
-        assert_eq!(direct, expected_parsed, "{name}: parse_zakura_block mismatch");
+        assert!(
+            !direct.ironwood_payloads_complete,
+            "{name}: zakura parse must not claim payload completeness"
+        );
+        assert_eq!(
+            ParsedCompactBlock { ironwood_payloads_complete: true, ..direct },
+            expected_parsed,
+            "{name}: parse_zakura_block mismatch"
+        );
     }
 }
 
@@ -774,7 +783,17 @@ fn all_zakura_vector_blocks_match_reference_parsers() {
         assert_eq!(single_pass.transaction_count, decoded.transactions.len());
 
         let direct = parse_zakura_block(&decoded, height.0).unwrap();
-        assert_eq!(direct, expected_parsed, "height {}: zakura parse mismatch", height.0);
+        assert!(
+            !direct.ironwood_payloads_complete,
+            "height {}: zakura parse must not claim payload completeness",
+            height.0
+        );
+        assert_eq!(
+            ParsedCompactBlock { ironwood_payloads_complete: true, ..direct },
+            expected_parsed,
+            "height {}: zakura parse mismatch",
+            height.0
+        );
     }
 
     assert!(tested_blocks > 50, "expected full zakura vector corpus, got {tested_blocks}");
@@ -1411,5 +1430,78 @@ fn pq_shielded_coins_change_fees_without_changing_compact_notes() {
         assert_eq!(tx.ironwood_spend_nullifiers, original.ironwood_spend_nullifiers);
         assert_eq!(i64::from(tx.fee), i64::from(original.fee) + delta);
         assert!(parse_transaction(&with_coin(switch, delta), hash, 0).is_err());
+    }
+}
+
+/// Overwrites each Ironwood JoinSplit output payload with deterministic bytes (`0xa0 + i` prefix,
+/// `i + 1` in the final byte) to check extraction order and full-width round-tripping.
+fn with_known_payloads(bytes: &[u8], outputs: usize) -> Vec<u8> {
+    use zcash_primitives::transaction::v7::Envelope;
+    let width = crate::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES;
+    let (header, deltas, mut effects, auth) = Envelope::read(bytes).unwrap().into_parts();
+    let data = &mut effects.last_mut().unwrap().data;
+    let start = data.len() - outputs * width;
+    for (i, payload) in (0u8..).zip(data[start..].chunks_exact_mut(width)) {
+        let (head, tail) = payload.split_at_mut(width - 1);
+        head.fill(0xa0 + i);
+        tail[0] = i + 1;
+    }
+    let mut wire = Vec::new();
+    Envelope::new(header, deltas, effects, auth).unwrap().write(&mut wire).unwrap();
+    wire
+}
+
+#[test]
+fn pq_shielded_extracts_joinsplit_payloads_and_codec_enforces_width() {
+    use crate::{
+        codec::{decode_ironwood_payloads, encode_ironwood_payloads},
+        types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloads},
+    };
+
+    let hash = zakura_chain::transaction::Hash([1; 32]);
+    let [sapling, orchard_switch, ironwood_switch, payment] = PQ_SHIELDED;
+
+    let (sapling_tx, sapling_payloads) = parse_transaction_with_payloads(sapling, hash, 3).unwrap();
+    assert_eq!(sapling_tx.ironwood_bundle_variant, 0);
+    assert!(sapling_payloads.is_none());
+
+    for (wire, outputs) in [(orchard_switch, 4usize), (ironwood_switch, 2), (payment, 7)] {
+        let mutated = with_known_payloads(wire, outputs);
+        let (compact, payloads) = parse_transaction_with_payloads(&mutated, hash, 5).unwrap();
+        let payloads = payloads.expect("IronwoodJoinSplit carries opaque payloads");
+        assert_eq!(compact.ironwood_bundle_variant, 1);
+        assert_eq!(compact.ironwood_actions.len(), outputs);
+        assert_eq!(payloads.tx_index, 5);
+        assert_eq!(payloads.action_count as usize, outputs);
+        assert_eq!(usize::from(payloads.payload_len), IRONWOOD_OPAQUE_PAYLOAD_BYTES);
+
+        let expanded = payloads.try_to_vec_of_bytes().unwrap();
+        assert_eq!(expanded.len(), outputs);
+        for (i, entry) in expanded.iter().enumerate() {
+            assert_eq!(entry.len(), IRONWOOD_OPAQUE_PAYLOAD_BYTES);
+            assert!(
+                entry[..IRONWOOD_OPAQUE_PAYLOAD_BYTES - 1].iter().all(|&b| b == 0xa0 + i as u8)
+            );
+            assert_eq!(entry[IRONWOOD_OPAQUE_PAYLOAD_BYTES - 1], i as u8 + 1);
+        }
+
+        let encoded = encode_ironwood_payloads(std::slice::from_ref(&payloads)).unwrap();
+        assert_eq!(decode_ironwood_payloads(&encoded).unwrap(), vec![payloads]);
+
+        // Mutating opaque payloads leaves compact Ironwood actions untouched.
+        let original = parse_transaction(wire, hash, 5).unwrap();
+        assert_eq!(compact.ironwood_actions, original.ironwood_actions);
+    }
+
+    for bad_len in
+        [0usize, 4, IRONWOOD_OPAQUE_PAYLOAD_BYTES - 1, IRONWOOD_OPAQUE_PAYLOAD_BYTES + 1, 2048]
+    {
+        let bad = IronwoodTxPayloads {
+            tx_index: 0,
+            action_count: 1,
+            payload_len: bad_len as u16,
+            raw_bytes: vec![0xaa; bad_len],
+        };
+        assert!(encode_ironwood_payloads(&[bad]).is_err());
     }
 }

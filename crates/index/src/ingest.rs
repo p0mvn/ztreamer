@@ -6,8 +6,8 @@ use zakura_chain::block;
 
 use crate::index::{IndexState, WriteBatch};
 use ztreamer_chain::{
-    codec::{CodecError, CompactBlockRecord, MAX_RECORD_BYTES, RANGE_SIZE, TreeSizes},
-    types::ParsedCompactBlock,
+    codec::{CodecError, CompactBlockRecord, MAX_INGEST_BLOCK_BYTES, RANGE_SIZE, TreeSizes},
+    types::{IronwoodBlockPayloads, ParsedCompactBlock},
 };
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
@@ -44,12 +44,14 @@ pub struct OrderedBuilder {
 
     /// Ordered map of parsed blocks pending batch inclusion.
     pending: BTreeMap<u32, (ParsedCompactBlock, usize)>,
-    /// Total encoded size of all blocks in `pending`.
+    /// Total ingest byte bound (compact record plus `ironwood_payloads` sidecar) of all blocks
+    /// in `pending`.
     pending_bytes: usize,
 
     /// Exclusive end of the contiguous pending prefix starting at `next_height`.
     ready_end: u64,
-    /// Total encoded size of all blocks in `[next_heicht, ready_end)`.
+    /// Total ingest byte bound (compact record plus `ironwood_payloads` sidecar) of all blocks
+    /// in `[next_height, ready_end)`.
     ready_bytes: usize,
 
     /// Hard memory budget for pending.
@@ -79,11 +81,11 @@ impl std::fmt::Debug for OrderedBuilder {
 /// while `pending` is above it. So when the channel is at its limit, the builder writes the ready
 /// blocks, also a partial range, and the channel gets room again.
 ///
-/// The value is `max_pending_bytes` minus the larger of one batch and one record of maximum
-/// size. The channel always lets the block at `first_missing_height` through. Because of this
-/// room, that block cannot make `pending` more than `max_pending_bytes`.
+/// The value is `max_pending_bytes` minus the larger of one batch and [`MAX_INGEST_BLOCK_BYTES`].
+/// The channel always lets the block at `first_missing_height` through. Because of this room,
+/// that block cannot make `pending` more than `max_pending_bytes`.
 pub fn partial_range_flush_threshold(max_pending_bytes: usize, max_batch_bytes: usize) -> usize {
-    max_pending_bytes.saturating_sub(max_batch_bytes.max(MAX_RECORD_BYTES))
+    max_pending_bytes.saturating_sub(max_batch_bytes.max(MAX_INGEST_BLOCK_BYTES))
 }
 
 impl OrderedBuilder {
@@ -107,7 +109,7 @@ impl OrderedBuilder {
         if block.height < self.next_height || self.pending.contains_key(&block.height) {
             return Err(IngestError::DuplicateHeight { height: block.height });
         }
-        let bytes = CompactBlockRecord::encoded_size_bound(&block.transactions)?;
+        let bytes = block.ingest_size_bound()?;
         let pending_bytes = self.pending_bytes.checked_add(bytes).ok_or(IngestError::Overflow)?;
         if pending_bytes > self.max_pending_bytes {
             return Err(IngestError::PendingBytes { limit: self.max_pending_bytes });
@@ -127,7 +129,8 @@ impl OrderedBuilder {
         Ok(())
     }
 
-    /// Encoded-size estimate, including the contiguous ready prefix.
+    /// Combined compact-record and `ironwood_payloads` sidecar byte bound, including the
+    /// contiguous ready prefix.
     pub const fn pending_bytes(&self) -> usize {
         self.pending_bytes
     }
@@ -137,7 +140,8 @@ impl OrderedBuilder {
         self.ready_end
     }
 
-    /// Encoded-size estimate of the contiguous ready prefix.
+    /// Combined compact-record and `ironwood_payloads` sidecar byte bound of the contiguous ready
+    /// prefix.
     pub const fn ready_bytes(&self) -> usize {
         self.ready_bytes
     }
@@ -165,6 +169,8 @@ impl OrderedBuilder {
         let base_generation = self.generation;
         let mut batch_bytes = 0usize;
         let mut records = Vec::new();
+        let mut ironwood_payloads = Vec::new();
+        let mut ironwood_payloads_complete = true;
 
         while let Some((block, bytes)) = self.pending.get(&self.next_height) {
             if durable_through.is_none_or(|height| block.height > height) {
@@ -205,6 +211,13 @@ impl OrderedBuilder {
             self.next_height = next_height;
             self.previous_hash = Some(block.hash);
             self.tree_sizes = end_tree_sizes;
+            ironwood_payloads_complete &= block.ironwood_payloads_complete;
+            if !block.ironwood_payloads.is_empty() {
+                ironwood_payloads.push(IronwoodBlockPayloads {
+                    height: block.height,
+                    entries: block.ironwood_payloads,
+                });
+            }
             records.push(CompactBlockRecord {
                 height: block.height,
                 hash: block.hash,
@@ -219,7 +232,13 @@ impl OrderedBuilder {
             return Ok(None);
         }
         self.generation = self.generation.checked_add(1).ok_or(IngestError::Overflow)?;
-        Ok(Some(WriteBatch { base_generation, seal_through, records }))
+        Ok(Some(WriteBatch {
+            base_generation,
+            seal_through,
+            records,
+            ironwood_payloads,
+            ironwood_payloads_complete,
+        }))
     }
 
     /// Builds batches through `through`, without a seal, until no batch is left. Returns their
@@ -229,11 +248,26 @@ impl OrderedBuilder {
         through: u32,
         max_batch_bytes: usize,
     ) -> Result<Vec<CompactBlockRecord>, IngestError> {
+        self.drain_records_with_payloads(through, max_batch_bytes).map(|(records, _, _)| records)
+    }
+
+    /// Builds batches through `through`, without a seal, returning both compact block records
+    /// and any non-empty per-block `(4, 1)` Ironwood payloads in height order, along with
+    /// whether all drained blocks came from a payload-complete source.
+    pub fn drain_records_with_payloads(
+        &mut self,
+        through: u32,
+        max_batch_bytes: usize,
+    ) -> Result<(Vec<CompactBlockRecord>, Vec<IronwoodBlockPayloads>, bool), IngestError> {
         let mut records = Vec::new();
+        let mut payloads = Vec::new();
+        let mut complete = true;
         while let Some(batch) = self.build_batch(Some(through), None, max_batch_bytes)? {
-            records.extend(batch.into_records());
+            complete &= batch.ironwood_payloads_complete;
+            payloads.extend(batch.ironwood_payloads);
+            records.extend(batch.records);
         }
-        Ok(records)
+        Ok((records, payloads, complete))
     }
 }
 
@@ -262,6 +296,7 @@ mod tests {
             }],
             orchard_actions: Vec::new(),
             ironwood_actions: Vec::new(),
+            ironwood_bundle_variant: 0,
         });
         first.sapling_additions = 1;
         let mut builder = OrderedBuilder::new(IndexState::default(), 1_000_000).unwrap();
@@ -354,6 +389,7 @@ mod tests {
                 sapling_outputs: Vec::new(),
                 orchard_actions: Vec::new(),
                 ironwood_actions: Vec::new(),
+                ironwood_bundle_variant: 0,
             });
             builder.push(block).unwrap();
         }
@@ -366,7 +402,9 @@ mod tests {
         let end_tree_sizes = batch.records.last().unwrap().end_tree_sizes;
         for threads in [1, 7] {
             let records = batch.records.clone();
-            let encoded = WriteBatch { records, ..batch }.encode(threads).unwrap();
+            let ironwood_payloads = batch.ironwood_payloads.clone();
+            let encoded =
+                WriteBatch { records, ironwood_payloads, ..batch }.encode(threads).unwrap();
             let actual: Vec<_> = encoded
                 .blocks
                 .into_iter()
@@ -375,5 +413,81 @@ mod tests {
             assert_eq!(actual, expected);
             assert_eq!(encoded.end_tree_sizes, end_tree_sizes);
         }
+    }
+
+    #[test]
+    fn ironwood_payloads_count_toward_pending_and_batch_budgets() {
+        use ztreamer_chain::types::{
+            CompactShieldedAction, IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloads,
+        };
+
+        let make_block = |height: u32| {
+            let mut block = parsed(record(height, Vec::new()));
+            let action_count = 8_u32;
+            let action = CompactShieldedAction {
+                nullifier: [height as u8; 32],
+                commitment: [2; 32],
+                ephemeral_key: [3; 32],
+                ephemeral_key_shifted: None,
+                ciphertext: [4; 52],
+            };
+            block.transactions.push(CompactTransaction {
+                index: 1,
+                txid: transaction::Hash([height as u8; 32]),
+                fee: 0,
+                orchard_spend_nullifiers: Vec::new(),
+                ironwood_spend_nullifiers: Vec::new(),
+                sapling_spends: Vec::new(),
+                sapling_outputs: Vec::new(),
+                orchard_actions: Vec::new(),
+                ironwood_actions: vec![action; action_count as usize],
+                ironwood_bundle_variant: 1,
+            });
+            block.ironwood_additions = action_count;
+            let payload_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES).unwrap();
+            block.ironwood_payloads.push(IronwoodTxPayloads {
+                tx_index: 1,
+                action_count,
+                payload_len,
+                raw_bytes: vec![
+                    height as u8;
+                    action_count as usize * IRONWOOD_OPAQUE_PAYLOAD_BYTES
+                ],
+            });
+            block
+        };
+
+        let first = make_block(0);
+        let second = make_block(1);
+        let compact_only = CompactBlockRecord::encoded_size_bound(&first.transactions).unwrap();
+        let ingest_bound = first.ingest_size_bound().unwrap();
+        assert!(ingest_bound > compact_only + 100);
+
+        // A budget covering only the compact record must reject the payload-bearing block.
+        let mut small_builder =
+            OrderedBuilder::new(IndexState::default(), compact_only + 100).unwrap();
+        assert!(matches!(small_builder.push(first.clone()), Err(IngestError::PendingBytes { .. })));
+
+        // Both pending_bytes and ready_bytes charge the full ingest bound, and batch cutoff splits
+        // two payload-bearing blocks when the target fits two compact-only records but not both
+        // sidecars.
+        let mut builder = OrderedBuilder::new(IndexState::default(), 4 * ingest_bound).unwrap();
+        builder.push(first).unwrap();
+        assert_eq!(builder.pending_bytes(), ingest_bound);
+        assert_eq!(builder.ready_bytes(), ingest_bound);
+        builder.push(second).unwrap();
+        assert_eq!(builder.pending_bytes(), 2 * ingest_bound);
+        assert_eq!(builder.ready_bytes(), 2 * ingest_bound);
+
+        let target = (2 * compact_only + 100).max(ingest_bound);
+        assert!(target < 2 * ingest_bound);
+        let batch1 = builder.build_batch(Some(1), None, target).unwrap().unwrap();
+        assert_eq!(batch1.records.len(), 1);
+        assert_eq!(batch1.records[0].height, 0);
+        let batch2 = builder.build_batch(Some(1), None, target).unwrap().unwrap();
+        assert_eq!(batch2.records.len(), 1);
+        assert_eq!(batch2.records[0].height, 1);
+        assert_eq!(builder.pending_bytes(), 0);
+        assert_eq!(builder.ready_bytes(), 0);
     }
 }
