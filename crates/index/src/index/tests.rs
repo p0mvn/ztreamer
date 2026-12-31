@@ -1566,7 +1566,20 @@ fn ironwood_payloads_store_only_v1_blocks_and_unwind_on_reorg() {
             true,
             None,
         ),
-        Err(IndexError::Replacement { height: 4 })
+        Err(IndexError::Continuity { height: 5 })
+    ));
+    let beyond_tip =
+        ztreamer_chain::types::IronwoodBlockPayloads { height: 9, entries: vec![p4.clone()] };
+    assert!(matches!(
+        index.replace_mutable_suffix_with_payloads(
+            state.generation(),
+            BlockId::new(5, record(5, Vec::new()).hash),
+            replacement.clone(),
+            &[beyond_tip],
+            true,
+            None,
+        ),
+        Err(IndexError::Replacement { height: 9 })
     ));
     index
         .replace_mutable_suffix_with_payloads(
@@ -1607,7 +1620,11 @@ fn seed_pre_nu9_coverage_allows_imported_index_to_cross_nu9_activation() {
         sampled_heights: Vec::new(),
     };
     let state = index.install_sealed_range(0, &blob, &meta).unwrap();
-    assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), None);
+    assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), Some(RANGE_SIZE - 1));
+    // Exercise the fallback for an index whose pre-NU9 coverage was never recorded.
+    let mut txn = index.env.write_txn().unwrap();
+    index.tables.metadata.put_ironwood_payloads_through(&mut txn, None).unwrap();
+    txn.commit().unwrap();
 
     // If NU9 was already active at or below the durable tip (RANGE_SIZE - 1), seeding refuses.
     assert!(!index.seed_pre_nu9_ironwood_payloads_coverage(RANGE_SIZE - 1).unwrap());
@@ -1621,12 +1638,30 @@ fn seed_pre_nu9_coverage_allows_imported_index_to_cross_nu9_activation() {
 
     let p_nu9 = IronwoodTxPayloads {
         tx_index: 1,
-        action_count: 1,
+        action_count: 2,
         payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
-        raw_bytes: vec![0xab; IRONWOOD_OPAQUE_PAYLOAD_BYTES],
+        raw_bytes: vec![0xab; 2 * IRONWOOD_OPAQUE_PAYLOAD_BYTES],
     };
     let mut builder = OrderedBuilder::new(state, 4 << 20).unwrap();
-    let mut nu9_block = parsed(record(RANGE_SIZE, Vec::new()));
+    use ztreamer_chain::types::{
+        CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit, CompactTransaction,
+    };
+    let output =
+        CompactIronwoodOutput { commitment: [1; 32], ephemeral_key: [2; 32], ciphertext: [3; 52] };
+    let tx = CompactTransaction {
+        index: 1,
+        txid: zakura_chain::transaction::Hash([1; 32]),
+        fee: 0,
+        orchard_spend_nullifiers: vec![],
+        sapling_spends: vec![],
+        sapling_outputs: vec![],
+        orchard_actions: vec![],
+        ironwood: Some(CompactIronwoodBundle::JoinSplits(vec![CompactJoinSplit {
+            nullifiers: vec![[4; 32], [5; 32]],
+            outputs: vec![output; 2],
+        }])),
+    };
+    let mut nu9_block = parsed(record(RANGE_SIZE, vec![tx]));
     nu9_block.ironwood_payloads = vec![p_nu9.clone()];
     builder.push(nu9_block).unwrap();
     let batch = builder.build_batch(Some(RANGE_SIZE), None, 4 << 20).unwrap().unwrap();

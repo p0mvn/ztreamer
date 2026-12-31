@@ -217,8 +217,8 @@ impl WireProjector {
     ) -> Result<TxProjection, CodecError> {
         let mut kept_shielded = false;
         let mut modified = false;
-        let mut chunks =
-            payload.map(|entry| entry.raw_bytes.chunks_exact(IRONWOOD_OPAQUE_PAYLOAD_BYTES));
+        let mut chunks = payload
+            .map(|entry| entry.raw_bytes.as_chunks::<IRONWOOD_OPAQUE_PAYLOAD_BYTES>().0.iter());
         let mut fields = WireFields::new(transaction);
         while let Some(field) = fields.next() {
             let field = field?;
@@ -287,17 +287,7 @@ impl WireProjector {
                                 .and_then(Iterator::next)
                                 .ok_or(CodecError::InvalidRecord)?;
                             let compact = if self.pools.ironwood { part.value } else { &[] };
-                            let len = compact.len()
-                                + prost::encoding::key_len(OUTPUT_PAYLOAD as u32)
-                                + prost::encoding::encoded_len_varint(bytes.len() as u64)
-                                + bytes.len();
-                            prost::encoding::encode_varint(
-                                RECORD_OUTPUT << 3 | 2,
-                                &mut self.record_buf,
-                            );
-                            prost::encoding::encode_varint(len as u64, &mut self.record_buf);
-                            self.record_buf.extend_from_slice(compact);
-                            WireField::write_len(OUTPUT_PAYLOAD, bytes, &mut self.record_buf);
+                            write_output(compact, bytes, &mut self.record_buf);
                         }
                         _ => {}
                     }
@@ -320,6 +310,19 @@ impl WireProjector {
             Ok(TxProjection::Passthrough)
         }
     }
+}
+
+/// Append the selected compact fields followed by the payload inside this output.
+fn write_output(compact: &[u8], payload: &[u8], out: &mut Vec<u8>) {
+    use prost::encoding::{encode_varint, encoded_len_varint, key_len};
+    let len = compact.len()
+        + key_len(OUTPUT_PAYLOAD as u32)
+        + encoded_len_varint(payload.len() as u64)
+        + payload.len();
+    encode_varint(RECORD_OUTPUT << 3 | 2, out);
+    encode_varint(len as u64, out);
+    out.extend_from_slice(compact);
+    WireField::write_len(OUTPUT_PAYLOAD, payload, out);
 }
 
 enum TxProjection {

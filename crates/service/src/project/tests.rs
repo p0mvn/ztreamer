@@ -1168,16 +1168,20 @@ fn mempool_projects_variant_1_ironwood_opaque_payloads_and_excludes_suffixes() {
 
 #[test]
 fn wire_payload_splice_matches_prost_bytes_and_rejects_malformed_rows_with_rollback() {
-    use ztreamer_chain::types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloadsRef};
+    use ztreamer_chain::types::{
+        CompactIronwoodBundle, CompactJoinSplit, IRONWOOD_OPAQUE_PAYLOAD_BYTES,
+        IronwoodTxPayloadsRef,
+    };
 
     let mut record = every_pool_record();
     record.transactions[0].index = 1;
-    use ztreamer_chain::types::{CompactIronwoodBundle, CompactJoinSplit};
-    record.transactions[0].ironwood =
-        Some(CompactIronwoodBundle::JoinSplits(vec![CompactJoinSplit {
-            nullifiers: vec![action(12).nullifier, action(13).nullifier],
-            outputs: vec![action(12).into(), action(13).into()],
-        }]));
+    record.transactions[0].ironwood = Some(CompactIronwoodBundle::JoinSplits(vec![
+            CompactJoinSplit {
+                nullifiers: vec![action(12).nullifier, action(13).nullifier],
+                outputs: vec![action(12).into(), action(13).into()],
+            };
+            2
+        ]));
     let v0_tx = CompactTransaction {
         index: 3,
         txid: transaction::Hash([0x33; 32]),
@@ -1193,12 +1197,14 @@ fn wire_payload_splice_matches_prost_bytes_and_rejects_malformed_rows_with_rollb
     let encoded_block = record.to_proto().encode_to_vec();
     let p0 = vec![0xaa; IRONWOOD_OPAQUE_PAYLOAD_BYTES];
     let p1 = vec![0xbb; IRONWOOD_OPAQUE_PAYLOAD_BYTES];
-    let mut raw = Vec::with_capacity(2 * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
+    let mut raw = Vec::with_capacity(4 * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
     raw.extend_from_slice(&p0);
     raw.extend_from_slice(&p1);
+    raw.extend_from_slice(&p1);
+    raw.extend_from_slice(&p0);
     let good = IronwoodTxPayloadsRef {
         tx_index: 1,
-        action_count: 2,
+        action_count: 4,
         payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
         raw_bytes: &raw,
     };
@@ -1214,6 +1220,9 @@ fn wire_payload_splice_matches_prost_bytes_and_rejects_malformed_rows_with_rollb
         let outputs = &mut expected_block.vtx[0].ironwood_join_splits[0].outputs;
         outputs[0].opaque_payload = p0.clone();
         outputs[1].opaque_payload = p1.clone();
+        let outputs = &mut expected_block.vtx[0].ironwood_join_splits[1].outputs;
+        outputs[0].opaque_payload = p1.clone();
+        outputs[1].opaque_payload = p0.clone();
         let mut expected_block = project_block(expected_block, pools, false);
         expected_block.ironwood_opaque_payloads_included = true;
 
