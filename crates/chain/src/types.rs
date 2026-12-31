@@ -66,6 +66,17 @@ impl IronwoodTxPayloads {
     /// validating that `payload_len == IRONWOOD_OPAQUE_PAYLOAD_BYTES` and
     /// `raw_bytes.len() == action_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES` without silent truncation.
     pub fn try_to_vec_of_bytes(&self) -> Result<Vec<Vec<u8>>, CodecError> {
+        self.validate()?;
+        Ok(self
+            .raw_bytes
+            .as_chunks::<IRONWOOD_OPAQUE_PAYLOAD_BYTES>()
+            .0
+            .iter()
+            .map(|payload| payload.to_vec())
+            .collect())
+    }
+
+    fn validate(&self) -> Result<(), CodecError> {
         let len = usize::from(self.payload_len);
         if len != IRONWOOD_OPAQUE_PAYLOAD_BYTES || self.action_count == 0 {
             return Err(CodecError::InvalidRecord);
@@ -75,7 +86,7 @@ impl IronwoodTxPayloads {
         if self.raw_bytes.len() != expected_len {
             return Err(CodecError::InvalidRecord);
         }
-        Ok(self.raw_bytes.chunks_exact(len).map(<[u8]>::to_vec).collect())
+        Ok(())
     }
 }
 
@@ -87,6 +98,37 @@ pub struct IronwoodBlockPayloads {
     pub height: u32,
     /// Non-empty list of `(4, 1)` transaction payloads in this block.
     pub entries: Vec<IronwoodTxPayloads>,
+}
+
+impl IronwoodBlockPayloads {
+    /// A complete source must supply exactly one fixed-width payload per JoinSplit output.
+    /// Compare in chain order so missing, duplicate and misplaced entries cannot cancel out.
+    pub fn cover(blocks: &[CompactBlockRecord], rows: &[Self]) -> bool {
+        if !rows.iter().is_sorted_by(|a, b| a.height < b.height)
+            || rows.iter().any(|row| {
+                row.entries.is_empty()
+                    || row.entries.iter().any(|entry| entry.validate().is_err())
+                    || !row.entries.iter().is_sorted_by(|a, b| a.tx_index < b.tx_index)
+            })
+        {
+            return false;
+        }
+        let expected = blocks.iter().flat_map(|block| {
+            block.transactions.iter().filter_map(move |tx| {
+                let records = tx.ironwood_join_splits();
+                (!records.is_empty()).then(|| {
+                    let count = records.iter().map(|r| r.outputs.len()).sum::<usize>();
+                    (block.height, tx.index, count)
+                })
+            })
+        });
+        let supplied = rows.iter().flat_map(|row| {
+            row.entries
+                .iter()
+                .map(move |entry| (row.height, entry.tx_index, entry.action_count as usize))
+        });
+        expected.eq(supplied)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

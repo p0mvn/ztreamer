@@ -149,6 +149,8 @@ impl ServingSnapshot {
             expected_height = expected_height.checked_add(1).ok_or(SnapshotError)?;
             previous_hash = Some(block.hash);
         }
+        let payloads_complete = volatile.ironwood_payloads_complete
+            && IronwoodBlockPayloads::cover(&volatile.blocks, &volatile.ironwood_payloads);
         let visible_tip = volatile
             .blocks
             .last()
@@ -162,7 +164,7 @@ impl ServingSnapshot {
             visible_tip,
             volatile_head: volatile.blocks.into(),
             volatile_ironwood_payloads: volatile.ironwood_payloads.into(),
-            volatile_ironwood_payloads_complete: volatile.ironwood_payloads_complete,
+            volatile_ironwood_payloads_complete: payloads_complete,
             ready: true,
             tip_fresh: true,
             last_source_success: Some(Instant::now()),

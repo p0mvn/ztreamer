@@ -71,8 +71,9 @@ impl WriteBatch {
             seal_through: self.seal_through,
             blocks,
             end_tree_sizes,
+            ironwood_payloads_complete: self.ironwood_payloads_complete
+                && IronwoodBlockPayloads::cover(&self.records, &self.ironwood_payloads),
             ironwood_payloads: self.ironwood_payloads,
-            ironwood_payloads_complete: self.ironwood_payloads_complete,
         })
     }
 }

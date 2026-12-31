@@ -115,7 +115,7 @@ impl<'env> IndexWriter<'env> {
         let mut blocks = blocks.into_iter().peekable();
         self.seal_ranges(seal_through, &mut blocks)?;
         self.put_mutable_blocks(blocks)?;
-        self.put_ironwood_payloads(&ironwood_payloads)?;
+        self.put_ironwood_payloads(&ironwood_payloads, expected_height..=last_height)?;
         if ironwood_payloads_complete {
             self.extend_payload_coverage(expected_height, last_height)?;
         }
@@ -163,15 +163,15 @@ impl<'env> IndexWriter<'env> {
         (delete_start..=old_tip.height).try_for_each(|height| self.delete_mutable_block(height))?;
         self.tables.ironwood_payloads.delete_above(&mut self.txn, ancestor.height)?;
         records.iter().try_for_each(|record| self.put_block(record))?;
-        self.put_ironwood_payloads(ironwood_payloads)?;
-
         let (tip, tree_sizes) =
             records.last().map_or((ancestor, ancestor_record.end_tree_sizes), |record| {
                 (BlockId::new(record.height, record.hash), record.end_tree_sizes)
             });
+        self.put_ironwood_payloads(ironwood_payloads, delete_start..=tip.height)?;
         let old_through = self.tables.metadata.get_ironwood_payloads_through(&self.txn)?;
         let new_through = if ironwood_payloads_complete
             && old_through.is_some_and(|through| through >= ancestor.height)
+            && IronwoodBlockPayloads::cover(&records, ironwood_payloads)
         {
             Some(tip.height)
         } else {
@@ -226,11 +226,12 @@ impl<'env> IndexWriter<'env> {
         self.tables.ironwood_payloads.delete_above(&mut self.txn, common_ancestor.height)?;
         self.delete_ranges_from(affected_start)?;
         canonical.iter().try_for_each(|record| self.put_block(record))?;
-        self.put_ironwood_payloads(ironwood_payloads)?;
         let tip = canonical.last().unwrap_or(&common);
+        self.put_ironwood_payloads(ironwood_payloads, first_changed..=tip.height)?;
         let old_through = self.tables.metadata.get_ironwood_payloads_through(&self.txn)?;
         let new_through = if ironwood_payloads_complete
             && old_through.is_some_and(|through| through >= common_ancestor.height)
+            && IronwoodBlockPayloads::cover(&canonical[prefix_len..], ironwood_payloads)
         {
             Some(tip.height)
         } else {
@@ -359,8 +360,12 @@ impl<'env> IndexWriter<'env> {
     pub(crate) fn put_ironwood_payloads(
         &mut self,
         payloads: &[IronwoodBlockPayloads],
+        heights: std::ops::RangeInclusive<u32>,
     ) -> Result<(), IndexError> {
         for block in payloads {
+            if !heights.contains(&block.height) {
+                return Err(IndexError::Replacement { height: block.height });
+            }
             self.tables.ironwood_payloads.put(&mut self.txn, block.height, &block.entries)?;
         }
         Ok(())

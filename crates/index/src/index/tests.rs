@@ -1471,6 +1471,19 @@ fn ironwood_payloads_store_only_v1_blocks_and_unwind_on_reorg() {
             r
         })
         .collect();
+    // An entry outside the replacement must never overwrite a retained block.
+    let misplaced = ztreamer_chain::types::IronwoodBlockPayloads { height: 4, entries: vec![p7] };
+    assert!(matches!(
+        index.replace_mutable_suffix_with_payloads(
+            state.generation(),
+            BlockId::new(5, record(5, Vec::new()).hash),
+            replacement.clone(),
+            &[misplaced],
+            true,
+            None,
+        ),
+        Err(IndexError::Replacement { height: 4 })
+    ));
     index
         .replace_mutable_suffix_with_payloads(
             state.generation(),

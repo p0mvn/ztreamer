@@ -1868,6 +1868,22 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
     b1.ironwood_payloads = vec![p_durable.clone()];
     let b2 = parsed(ztreamer_chain::test_utils::record(2, Vec::new()));
     let r3 = ztreamer_chain::test_utils::record(3, vec![iw_tx(3)]);
+    let row = IronwoodBlockPayloads { height: 3, entries: vec![p_volatile.clone()] };
+    let covers = |rows: &[IronwoodBlockPayloads]| {
+        IronwoodBlockPayloads::cover(std::slice::from_ref(&r3), rows)
+    };
+    assert!(covers(std::slice::from_ref(&row)));
+    assert!(!covers(&[row.clone(), row.clone()]));
+    let mut misplaced = row.clone();
+    misplaced.entries[0].tx_index += 1;
+    assert!(!covers(&[misplaced]));
+    let mut short = row.clone();
+    short.entries[0].raw_bytes.pop();
+    assert!(!covers(&[short]));
+    let mut fewer = row.clone();
+    fewer.entries[0].action_count = 1;
+    fewer.entries[0].raw_bytes.truncate(fixed);
+    assert!(!covers(&[fewer]));
 
     let mut builder = ztreamer_index::ingest::OrderedBuilder::new(ctx.state, 1_000_000).unwrap();
     for b in [b0, b1, b2] {
@@ -1875,13 +1891,7 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
     }
     let batch = builder.build_batch(Some(2), None, 1_000_000).unwrap().unwrap();
     let state = ctx.index.write(batch).unwrap();
-    ctx.follower
-        .publish_head_with_payloads(
-            state,
-            vec![r3],
-            vec![IronwoodBlockPayloads { height: 3, entries: vec![p_volatile.clone()] }],
-        )
-        .unwrap();
+    ctx.follower.publish_head_with_payloads(state, vec![r3], vec![row]).unwrap();
 
     // Disabled server returns UNIMPLEMENTED for GetBlockRange requesting IRONWOOD_OPAQUE_PAYLOADS.
     let mut req = range(0, 3);
@@ -2070,7 +2080,7 @@ async fn snapshot_coverage_advances_until_the_first_range_missing_payloads() {
 }
 
 #[tokio::test]
-async fn missing_variant_1_payload_row_fails_range_stream() {
+async fn missing_payload_disables_support_in_recent_and_durable_blocks() {
     use ztreamer_chain::{
         test_utils::parsed,
         types::{CompactShieldedAction, CompactTransaction},
@@ -2100,7 +2110,10 @@ async fn missing_variant_1_payload_row_fails_range_stream() {
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),
     };
-    let b0 = parsed(ztreamer_chain::test_utils::record(0, vec![tx]));
+    let record = ztreamer_chain::test_utils::record(0, vec![tx]);
+    ctx.follower.publish_head_with_payloads(ctx.state, vec![record.clone()], vec![]).unwrap();
+    assert!(!enabled.lightd_info().ironwood_join_split_payload_support);
+    let b0 = parsed(record);
     // Intentionally leave `b0.ironwood_payloads` empty while claiming complete coverage.
     let mut builder = ztreamer_index::ingest::OrderedBuilder::new(ctx.state, 1_000_000).unwrap();
     builder.push(b0).unwrap();
@@ -2111,10 +2124,11 @@ async fn missing_variant_1_payload_row_fails_range_stream() {
     let mut req = range(0, 0);
     req.pool_types =
         vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32];
-    let mut stream = enabled.range(req, false).await.unwrap();
-    let err = stream.next().await.unwrap().unwrap_err();
-    assert_eq!(err.code(), tonic::Code::Internal);
-    assert!(stream.next().await.is_none(), "error must latch the range stream closed");
+    assert!(!enabled.lightd_info().ironwood_join_split_payload_support);
+    let Err(err) = enabled.range(req, false).await else {
+        panic!("payload requests must fail before streaming");
+    };
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
 }
 
 #[tokio::test]
