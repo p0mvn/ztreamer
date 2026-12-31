@@ -250,7 +250,13 @@ impl<'env> IndexWriter<'env> {
         blob: &[u8],
         chain: &RangeChain,
         meta: &RangeMeta,
+        nu9_activation: Option<u32>,
     ) -> Result<IndexState, IndexError> {
+        if let (Some(height), Some(activation)) = (chain.last_old_action, nu9_activation)
+            && height >= activation
+        {
+            return Err(IndexError::AmbiguousIronwood { height });
+        }
         let last = &chain.last;
         let entry = &meta.entry;
         if entry.range_version != RANGE_FORMAT_VERSION

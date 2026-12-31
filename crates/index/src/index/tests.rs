@@ -262,6 +262,90 @@ fn install(index: &Index, start: u32, state: VerifyState) -> Result<IndexState, 
     index.install_sealed_range(start, &blob, &meta)
 }
 
+/// Old snapshots encoded two outputs as actions and the remaining key-switch
+/// spends as repeated bytes in field 13. Equal-size payments had no field 13.
+fn old_ironwood_range(extra_spends: u8) -> (Vec<u8>, RangeMeta) {
+    use prost::Message;
+    use ztreamer_protocol::proto::{CompactOrchardAction, CompactTx};
+
+    let mut records = range_records(0);
+    let last = records.last_mut().unwrap();
+    last.end_tree_sizes.ironwood = 2;
+    let mut tx = CompactTx {
+        txid: vec![9; 32],
+        ironwood_actions: (0..2)
+            .map(|i| CompactOrchardAction {
+                nullifier: vec![i; 32],
+                cmx: vec![1; 32],
+                ephemeral_key: vec![2; 32],
+                ciphertext: vec![3; 52],
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    for i in 2..2 + extra_spends {
+        prost::encoding::bytes::encode(13, &vec![i; 32], &mut tx);
+    }
+    let mut payload = last.to_proto().encode_to_vec();
+    let mut rows: Vec<_> = records.iter().map(|r| r.encode().unwrap()).collect();
+    let row = rows.last_mut().unwrap();
+    prost::encoding::bytes::encode(7, &tx, &mut payload);
+    row.truncate(1 + size_of::<u32>() + 2 * size_of::<block::Hash>());
+    row.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    row.extend_from_slice(&payload);
+    let blob = ztreamer_chain::codec::encode_range_from_bytes(
+        &rows.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut meta = snapshot_meta(0, VerifyState::Verified, &blob);
+    meta.entry.end_tree_sizes.ironwood = 2;
+    (blob, meta)
+}
+
+#[test]
+fn snapshot_rejects_flattened_ironwood_at_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = open_index(dir.path()).with_nu9_activation(Some(999));
+    for extra in [8, 0] {
+        let (blob, meta) = old_ironwood_range(extra);
+        let checked = CheckedRange::check(blob.clone().into(), &meta.entry).unwrap();
+        for result in [
+            index.install_sealed_range(0, &blob, &meta),
+            index.install_checked_range(&checked, &meta),
+        ] {
+            assert!(matches!(result, Err(IndexError::AmbiguousIronwood { height: 999 })));
+        }
+        assert_eq!(index.state().unwrap(), IndexState::default());
+        assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), None);
+    }
+}
+
+#[test]
+fn snapshot_accepts_old_actions_before_activation_and_new_actions_after() {
+    let (blob, meta) = old_ironwood_range(0);
+    let dir = tempfile::tempdir().unwrap();
+    let before = open_index(dir.path()).with_nu9_activation(Some(1000));
+    before.install_sealed_range(0, &blob, &meta).unwrap();
+    let unscheduled = tempfile::tempdir().unwrap();
+    open_index(unscheduled.path())
+        .with_nu9_activation(None)
+        .install_sealed_range(0, &blob, &meta)
+        .unwrap();
+    let records = (0..RANGE_SIZE)
+        .map(|i| decode_range_record(&blob, i as usize).unwrap())
+        .collect::<Vec<_>>();
+    let current = encode_range(&records).unwrap();
+    let mut updated = snapshot_meta(0, VerifyState::Verified, &current);
+    updated.entry.end_tree_sizes.ironwood = 2;
+    let checked = CheckedRange::check(current.into(), &updated.entry).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let after = open_index(other.path()).with_nu9_activation(Some(999));
+    after.install_checked_range(&checked, &updated).unwrap();
+    assert_eq!(after.latest().unwrap().ironwood_payloads_through().unwrap(), Some(999));
+}
+
 #[test]
 fn live_append_extends_snapshot_payload_coverage_after_restart() {
     let dir = tempfile::tempdir().unwrap();

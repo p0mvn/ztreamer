@@ -13,7 +13,7 @@ use std::{
 
 use eyre::{Result, WrapErr};
 use tonic::transport::{Identity, Server, ServerTlsConfig};
-use zakura_chain::parameters::Network;
+use zakura_chain::parameters::{Network, NetworkUpgrade};
 use ztreamer_index::index::Index;
 use ztreamer_service::{CacheConfig, WorkLimits};
 use ztreamer_sync::pipeline::PipelineConfig;
@@ -80,7 +80,8 @@ impl IndexConfig {
         })
         .await
         .wrap_err("index open task panicked")??;
-        Ok(Arc::new(index))
+        let activation = NetworkUpgrade::Nu9.activation_height(network).map(|height| height.0);
+        Ok(Arc::new(index.with_nu9_activation(activation)))
     }
 
     /// Opens the index for the chain in its identity row. Refuses a directory with no index.

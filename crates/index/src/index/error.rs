@@ -52,6 +52,10 @@ pub enum IndexError {
     RangeOrder { start: u32, next: u32 },
     #[error("range blob does not continue the chain at height {height}")]
     RangeBlob { height: u32 },
+    #[error(
+        "snapshot may contain flattened Ironwood JoinSplits at height {height}; rebuild from a pre-NU9 snapshot"
+    )]
+    AmbiguousIronwood { height: u32 },
     #[error("block hash at height {height} is in the index already")]
     DuplicateHash { height: u32 },
     #[error("index has mutable rows; an install needs an index with no mutable rows")]

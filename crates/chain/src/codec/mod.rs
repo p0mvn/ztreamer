@@ -22,9 +22,12 @@ use crate::{
 /// The number of blocks in a sealed range.
 pub const RANGE_SIZE: u32 = 1_000;
 
-/// The format version of one block record. Records with shifted ephemeral keys (the `epk-shift`
-/// feature) are version 2.
+/// Original block format, version 1 or version 2 with shifted ephemeral keys.
 pub(crate) const BLOCK_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 2 } else { 1 };
+// Versions 3 and 4 distinguish genuine variant-0 actions from the old flattened
+// JoinSplit encoding. Older readers must also reject blocks with direct JoinSplits.
+const DIRECT_BLOCK_VERSION: u8 = BLOCK_FORMAT_VERSION + 2;
+
 /// The format version of the packed range blobs that the index writes. Ranges of records with
 /// shifted ephemeral keys are version 2, so replicas and snapshots of the other format are
 /// refused.
@@ -400,7 +403,8 @@ impl CompactBlockRecord {
             return Err(CodecError::Length);
         }
         bytes.reserve(PROTOBUF_ENVELOPE_BYTES + len);
-        bytes.push(BLOCK_FORMAT_VERSION);
+        let has_ironwood = self.transactions.iter().any(|tx| tx.ironwood.is_some());
+        bytes.push(if has_ironwood { DIRECT_BLOCK_VERSION } else { BLOCK_FORMAT_VERSION });
         put_u32(bytes, self.height);
         bytes.extend_from_slice(&self.hash.0);
         bytes.extend_from_slice(&self.previous_hash.0);
@@ -455,7 +459,7 @@ fn protobuf_envelope(bytes: &[u8]) -> Result<(u32, block::Hash, block::Hash, &[u
         return Err(CodecError::Length);
     }
     let mut reader = Reader::new(bytes);
-    if reader.u8()? != BLOCK_FORMAT_VERSION {
+    if !matches!(reader.u8()?, BLOCK_FORMAT_VERSION | DIRECT_BLOCK_VERSION) {
         return Err(CodecError::InvalidRecord);
     }
     let height = reader.u32()?;
@@ -675,6 +679,12 @@ impl<'a> RangeDecoder<'a> {
     /// `index`, and that the first and the last record agree with the hashes in the envelope.
     pub fn record(&self, index: usize) -> Result<CompactBlockRecord, CodecError> {
         self.record_as(index)
+    }
+
+    /// Whether this record predates the distinction between legacy actions and flattened
+    /// JoinSplits. Check this only for decoded records containing Ironwood actions.
+    pub fn uses_old_action_format(&self, index: usize) -> Result<bool, CodecError> {
+        Ok(self.record_bytes(index)?.first() == Some(&BLOCK_FORMAT_VERSION))
     }
 
     /// The record at `index` of the range, as `T`.

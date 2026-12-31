@@ -229,7 +229,7 @@ fn shifted_keys_round_trip_and_other_lengths_are_refused() {
         end_tree_sizes: TreeSizes { sapling: 0, orchard: 1, ironwood: 1 },
     };
     let encoded = record.encode().unwrap();
-    assert_eq!(encoded[0], if epk_shift::ENABLED { 2 } else { 1 });
+    assert_eq!(encoded[0], if epk_shift::ENABLED { 4 } else { 3 });
     assert_eq!(CompactBlockRecord::decode(&encoded).unwrap(), record);
 
     for len in [1, 31, 33] {
@@ -957,6 +957,7 @@ fn join_split_boundaries_survive_index_round_trip() {
         let tx = crate::parser::parse_transaction(bytes, transaction::Hash([1; 32]), 1).unwrap();
         let record = crate::test_utils::record(100, vec![tx]);
         let encoded = record.encode().unwrap();
+        assert_eq!(encoded[0], DIRECT_BLOCK_VERSION);
         assert_eq!(&encoded[PROTOBUF_ENVELOPE_BYTES..], record.to_proto().encode_to_vec());
         let restored = CompactBlockRecord::decode(&encoded).unwrap();
         assert_eq!(restored, record);

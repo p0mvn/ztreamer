@@ -188,9 +188,9 @@ use ztreamer_chain::codec::RANGE_SIZE;
 /// threads used all of them: `MDB_READERS_FULL`. A slot is 64 bytes of the lock file.
 const MAX_READERS: u32 = 1_024;
 
-/// Schemas 3 and 4 preserve JoinSplit boundaries, with shifted ephemeral keys only in 4.
-/// Refuse older indexes because flattened variant-1 records cannot recover those boundaries.
-pub const SCHEMA_VERSION: u32 = if ztreamer_chain::epk_shift::ENABLED { 4 } else { 3 };
+/// Schemas 5 and 6 check snapshot actions against NU9, with shifted keys only in 6.
+/// Earlier indexes could already contain flattened JoinSplits imported from snapshots.
+pub const SCHEMA_VERSION: u32 = if ztreamer_chain::epk_shift::ENABLED { 6 } else { 5 };
 pub const PERSIST_DEPTH: u32 = 10;
 pub const SEAL_DEPTH: u32 = 100;
 
@@ -198,6 +198,7 @@ pub const SEAL_DEPTH: u32 = 100;
 pub struct Index {
     env: Env,
     tables: Tables,
+    nu9_activation: Option<u32>,
 }
 
 impl std::fmt::Debug for Index {
@@ -263,10 +264,20 @@ impl Index {
         }
         txn.commit()?;
 
-        let index = Self { env, tables };
+        // Without a network schedule, refuse ambiguous snapshots at any height.
+        let index = Self { env, tables, nu9_activation: Some(0) };
         index.latest()?.verify_continuity()?;
         record_durable_height(index.state()?);
         Ok(index)
+    }
+
+    /// Allow old Ironwood snapshot actions strictly before this network's NU9 height.
+    /// Pass `None` only for a network without NU9. With no schedule supplied, imports
+    /// reject old action records at every height.
+    #[must_use]
+    pub const fn with_nu9_activation(mut self, height: Option<u32>) -> Self {
+        self.nu9_activation = height;
+        self
     }
 
     /// The state of the index at the current generation.
@@ -455,7 +466,7 @@ impl Index {
             return Err(IndexError::RangeBlob { height: start });
         }
         let chain = range.check_chain(state.install_parent_hash(), state.tree_sizes)?;
-        writer.install(start, blob, &chain, meta)
+        writer.install(start, blob, &chain, meta, self.nu9_activation)
     }
 
     /// Installs a range that [`CheckedRange::check`] checked, and its metadata, in one write.
@@ -487,7 +498,7 @@ impl Index {
         if !chain.links_to(state.install_parent_hash(), state.tree_sizes) {
             return Err(IndexError::RangeBlob { height: start });
         }
-        writer.install(start, range.blob(), chain, meta)
+        writer.install(start, range.blob(), chain, meta, self.nu9_activation)
     }
 
     /// Atomically writes a batch and packs newly sealed ranges.

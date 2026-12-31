@@ -355,6 +355,7 @@ impl<'txn> SealedRange<'txn> {
     ) -> Result<RangeChain, RangeCheckError<E>> {
         let mut ids = Vec::with_capacity(RANGE_SIZE as usize);
         let mut needs_payloads = false;
+        let mut last_old_action = None;
         let (mut below, mut first, mut last) = (parent, None, None);
         for height in self.start()..=self.end() {
             let record: CompactBlockRecord = self
@@ -362,6 +363,14 @@ impl<'txn> SealedRange<'txn> {
                 .and_then(|record: CompactBlockRecord| record.check().map(|()| record))
                 .map_err(|source| RangeCheckError::Record { height, source })?;
             visit(&record).map_err(RangeCheckError::Visit)?;
+            if record.transactions.iter().any(|tx| !tx.legacy_ironwood_actions().is_empty())
+                && self
+                    .decoder
+                    .uses_old_action_format((height - self.start()) as usize)
+                    .map_err(|source| RangeCheckError::Record { height, source })?
+            {
+                last_old_action = Some(height);
+            }
             needs_payloads |=
                 record.transactions.iter().any(|tx| !tx.ironwood_join_splits().is_empty());
             if record.height != height
@@ -381,7 +390,7 @@ impl<'txn> SealedRange<'txn> {
             last = Some(record);
         }
         let (first, last) = first.zip(last).expect("a range holds RANGE_SIZE records");
-        Ok(RangeChain { ids, first, last, needs_payloads })
+        Ok(RangeChain { ids, first, last, needs_payloads, last_old_action })
     }
 }
 
@@ -399,6 +408,8 @@ pub(crate) struct FirstLink {
 pub(crate) struct RangeChain {
     /// A sealed blob carries compact outputs only. A JoinSplit needs a separate payload row.
     pub(crate) needs_payloads: bool,
+    /// Only the target index knows whether NU9 was active at this height.
+    pub(crate) last_old_action: Option<u32>,
     pub(crate) ids: Vec<BlockId>,
     pub(crate) first: FirstLink,
     pub(crate) last: CompactBlockRecord,
