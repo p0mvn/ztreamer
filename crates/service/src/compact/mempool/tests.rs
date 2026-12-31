@@ -801,15 +801,21 @@ async fn mempool_tx_gates_and_serves_variant_1_ironwood_opaque_payloads() {
     assert_eq!(combined.len(), 1);
     assert_eq!(combined[0].txid, txid.0);
     assert_eq!(combined[0].ironwood_bundle_variant, 1);
-    assert_eq!(combined[0].ironwood_actions.len(), 7);
-    assert_eq!(combined[0].ironwood_opaque_payloads.len(), 7);
+    let payloads = |tx: &proto::CompactTx| {
+        tx.ironwood_join_splits
+            .iter()
+            .flat_map(|r| &r.outputs)
+            .map(|o| o.opaque_payload.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(combined[0].ironwood_actions.is_empty());
+    assert_eq!(combined[0].ironwood_join_splits.len(), 2);
+    assert_eq!(payloads(&combined[0]).len(), 7);
     assert!(
-        combined[0]
-            .ironwood_opaque_payloads
+        payloads(&combined[0])
             .iter()
             .all(|p| p.len() == ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES)
     );
-
     let payload_only: Vec<_> = enabled
         .mempool_tx(proto::GetMempoolTxRequest {
             pool_types: vec![proto::PoolType::IronwoodOpaquePayloads as i32],
@@ -823,7 +829,7 @@ async fn mempool_tx_gates_and_serves_variant_1_ironwood_opaque_payloads() {
     assert_eq!(payload_only.len(), 1);
     assert_eq!(payload_only[0].ironwood_bundle_variant, 1);
     assert!(payload_only[0].ironwood_actions.is_empty());
-    assert_eq!(payload_only[0].ironwood_opaque_payloads, combined[0].ironwood_opaque_payloads);
+    assert_eq!(payloads(&payload_only[0]), payloads(&combined[0]));
 }
 
 #[tokio::test]

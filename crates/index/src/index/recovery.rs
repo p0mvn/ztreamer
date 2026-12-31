@@ -101,7 +101,7 @@ impl RecoveryState {
                     sections.as_deref_mut(),
                 )?;
             }
-            for a in &tx.ironwood_actions {
+            for a in tx.ironwood_outputs() {
                 self.push(2, Leaf::ironwood(&a.commitment, &a.nullifier), sections.as_deref_mut())?;
             }
         }

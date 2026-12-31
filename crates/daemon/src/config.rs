@@ -117,7 +117,7 @@ pub struct ServerConfig {
     /// Serve `CompactTx.pqVin` and `CompactTx.pqVout` on demand from the node in `GetBlock`,
     /// `GetBlockRange`, and `GetMempoolTx`, and report `LightdInfo.pqCompactSupport = true`.
     pub pq_compact_support: bool,
-    /// Serve `CompactTx.ironwoodOpaquePayloads` from the uncompressed `ironwood_payloads` table or
+    /// Serve `CompactIronwoodOutput.opaquePayload` from the uncompressed `ironwood_payloads` table or
     /// volatile head in `GetBlockRange` and `GetMempoolTx`, and report
     /// `LightdInfo.ironwoodJoinSplitPayloadSupport = true`.
     pub ironwood_payload_support: bool,

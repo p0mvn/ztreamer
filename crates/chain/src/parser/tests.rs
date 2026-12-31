@@ -649,12 +649,11 @@ fn reference(transaction: &Transaction, index: u64) -> CompactTransaction {
         txid: transaction.hash(),
         fee,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_spend_nullifiers: Vec::new(),
+        ironwood_join_splits: Vec::new(),
         sapling_spends,
         sapling_outputs,
         orchard_actions: transaction.orchard_actions().map(action).collect(),
         ironwood_actions: transaction.ironwood_actions().map(action).collect(),
-        ironwood_bundle_variant: 0,
     }
 }
 
@@ -1363,11 +1362,11 @@ fn pq_shielded_tracks_spends_without_inventing_outputs() {
     assert!(orchard.orchard_actions.is_empty());
     assert!(ironwood.orchard_spend_nullifiers.is_empty());
     for (tx, records) in [(orchard, 2), (ironwood, 1)] {
-        assert_eq!(tx.ironwood_actions.len(), 2 * records);
-        assert_eq!(tx.ironwood_spend_nullifiers.len(), 8 * records);
+        assert_eq!(tx.ironwood_outputs().count(), 2 * records);
+        assert_eq!(tx.ironwood_join_splits.len(), records);
     }
-    assert_eq!(payment.ironwood_actions.len(), 7);
-    assert!(payment.ironwood_spend_nullifiers.is_empty());
+    assert_eq!(payment.ironwood_outputs().count(), 7);
+    assert!(payment.ironwood_join_splits.iter().all(|r| r.unpaired.is_empty()));
 }
 
 // Keep the fixture's JoinSplits intact. Change the fee by the net amount
@@ -1408,8 +1407,7 @@ fn pq_shielded_coins_change_fees_without_changing_compact_notes() {
     for delta in [400, -400] {
         let wire = with_coin(payment, delta);
         let tx = parse_transaction(&wire, hash, 0).unwrap();
-        assert_eq!(tx.ironwood_actions, original.ironwood_actions);
-        assert_eq!(tx.ironwood_spend_nullifiers, original.ironwood_spend_nullifiers);
+        assert_eq!(tx.ironwood_join_splits, original.ironwood_join_splits);
         assert_eq!(i64::from(tx.fee), i64::from(original.fee) + delta);
         assert!(parse_transaction(&with_coin(switch, delta), hash, 0).is_err());
     }
@@ -1444,15 +1442,15 @@ fn pq_shielded_extracts_joinsplit_payloads_and_codec_enforces_width() {
     let [sapling, orchard_switch, ironwood_switch, payment] = PQ_SHIELDED;
 
     let (sapling_tx, sapling_payloads) = parse_transaction_with_payloads(sapling, hash, 3).unwrap();
-    assert_eq!(sapling_tx.ironwood_bundle_variant, 0);
+    assert_eq!(sapling_tx.ironwood_bundle_variant(), 0);
     assert!(sapling_payloads.is_none());
 
     for (wire, outputs) in [(orchard_switch, 4usize), (ironwood_switch, 2), (payment, 7)] {
         let mutated = with_known_payloads(wire, outputs);
         let (compact, payloads) = parse_transaction_with_payloads(&mutated, hash, 5).unwrap();
         let payloads = payloads.expect("IronwoodJoinSplit carries opaque payloads");
-        assert_eq!(compact.ironwood_bundle_variant, 1);
-        assert_eq!(compact.ironwood_actions.len(), outputs);
+        assert_eq!(compact.ironwood_bundle_variant(), 1);
+        assert_eq!(compact.ironwood_outputs().count(), outputs);
         assert_eq!(payloads.tx_index, 5);
         assert_eq!(payloads.action_count as usize, outputs);
         assert_eq!(payloads.payload_len, 1_690);
@@ -1472,7 +1470,7 @@ fn pq_shielded_extracts_joinsplit_payloads_and_codec_enforces_width() {
 
         // Mutating opaque payloads leaves compact Ironwood actions untouched.
         let original = parse_transaction(wire, hash, 5).unwrap();
-        assert_eq!(compact.ironwood_actions, original.ironwood_actions);
+        assert_eq!(compact.ironwood_join_splits, original.ironwood_join_splits);
     }
 
     for bad_len in [

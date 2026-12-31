@@ -368,7 +368,7 @@ impl CompactBlockRecord {
         TreeSizes {
             sapling: count(|tx| tx.sapling_outputs.len()),
             orchard: count(|tx| tx.orchard_actions.len()),
-            ironwood: count(|tx| tx.ironwood_actions.len()),
+            ironwood: count(|tx| tx.ironwood_outputs().count()),
         }
     }
 
@@ -414,10 +414,13 @@ impl CompactBlockRecord {
                 .map(|tx| {
                     64 + 36 * tx.sapling_spends.len() as u128
                         + 34 * tx.orchard_spend_nullifiers.len() as u128
-                        + 34 * tx.ironwood_spend_nullifiers.len() as u128
+                        + tx.ironwood_join_splits
+                            .iter()
+                            .map(|r| 8 + 34 * r.unpaired.len() as u128)
+                            .sum::<u128>()
                         + 128 * tx.sapling_outputs.len() as u128
                         + ACTION_SIZE_BOUND * tx.orchard_actions.len() as u128
-                        + ACTION_SIZE_BOUND * tx.ironwood_actions.len() as u128
+                        + ACTION_SIZE_BOUND * tx.ironwood_outputs().count() as u128
                         + 6
                 })
                 .sum::<u128>();

@@ -1076,7 +1076,10 @@ fn key_switch_record() -> CompactBlockRecord {
     tx.sapling_outputs.clear();
     tx.orchard_actions.clear();
     tx.orchard_spend_nullifiers = vec![[3; 32], [4; 32]];
-    tx.ironwood_spend_nullifiers = vec![[7; 32], [8; 32]];
+    let mut outputs = std::mem::take(&mut tx.ironwood_actions);
+    outputs.push(outputs[0]);
+    tx.ironwood_join_splits =
+        vec![ztreamer_chain::types::CompactJoinSplit { outputs, unpaired: vec![[7; 32]; 8] }];
     record
 }
 
@@ -1098,8 +1101,10 @@ fn key_switch_spends_are_visible_only_in_the_requested_pool() {
         assert_eq!(convert_transaction(&record.transactions[0], orchard).as_ref(), Some(tx));
         let destination = project_block(record.to_proto(), ironwood, nullifiers);
         assert!(destination.vtx[0].orchard_spend_nullifiers.is_empty());
-        assert_eq!(destination.vtx[0].ironwood_spend_nullifiers, [vec![7; 32], vec![8; 32]]);
-        assert!(tx.ironwood_spend_nullifiers.is_empty());
+        let r = &destination.vtx[0].ironwood_join_splits[0];
+        assert_eq!(r.nullifiers.len(), 10);
+        assert_eq!(r.outputs.len(), if nullifiers { 0 } else { 2 });
+        assert!(tx.ironwood_join_splits.is_empty());
     }
 }
 
@@ -1110,12 +1115,19 @@ fn mempool_projects_variant_1_ironwood_opaque_payloads_and_excludes_suffixes() {
     let entries = [(wire.to_vec(), txid)];
     let expected_len = ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES;
 
+    let payloads = |tx: &proto::CompactTx| {
+        tx.ironwood_join_splits
+            .iter()
+            .flat_map(|r| &r.outputs)
+            .map(|o| o.opaque_payload.clone())
+            .collect::<Vec<_>>()
+    };
     // Default shielded request reports variant 1 without payloads.
     let default = compact_mempool_txs(&entries, PoolSelection::ALL_SHIELDED, &[]).unwrap();
     assert_eq!(default.len(), 1);
-    assert_eq!(default[0].ironwood_actions.len(), 7);
+    assert_eq!(default[0].ironwood_join_splits.len(), 2);
     assert_eq!(default[0].ironwood_bundle_variant, 1);
-    assert!(default[0].ironwood_opaque_payloads.is_empty());
+    assert!(payloads(&default[0]).iter().all(Vec::is_empty));
 
     // Combined [IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS] returns actions and full-width payloads.
     let combined_pools = PoolSelection::from_mempool_request(
@@ -1126,10 +1138,10 @@ fn mempool_projects_variant_1_ironwood_opaque_payloads_and_excludes_suffixes() {
     .unwrap();
     let combined = compact_mempool_txs(&entries, combined_pools, &[]).unwrap();
     assert_eq!(combined.len(), 1);
-    assert_eq!(combined[0].ironwood_actions.len(), 7);
+    assert_eq!(combined[0].ironwood_join_splits.len(), 2);
     assert_eq!(combined[0].ironwood_bundle_variant, 1);
-    assert_eq!(combined[0].ironwood_opaque_payloads.len(), 7);
-    assert!(combined[0].ironwood_opaque_payloads.iter().all(|p| p.len() == expected_len));
+    assert_eq!(payloads(&combined[0]).len(), 7);
+    assert!(payloads(&combined[0]).iter().all(|p| p.len() == expected_len));
 
     // Payload-only request retains variant 1 with empty actions and full-width payloads.
     let payload_only_pools = PoolSelection::from_mempool_request(
@@ -1142,7 +1154,7 @@ fn mempool_projects_variant_1_ironwood_opaque_payloads_and_excludes_suffixes() {
     assert_eq!(payload_only.len(), 1);
     assert!(payload_only[0].ironwood_actions.is_empty());
     assert_eq!(payload_only[0].ironwood_bundle_variant, 1);
-    assert_eq!(payload_only[0].ironwood_opaque_payloads, combined[0].ironwood_opaque_payloads);
+    assert_eq!(payloads(&payload_only[0]), payloads(&combined[0]));
 
     // exclude_txid_suffixes applies before payload projection.
     let excluded =
@@ -1273,7 +1285,7 @@ fn every_pool_record() -> CompactBlockRecord {
             txid: transaction::Hash([6; 32]),
             fee: 20_000,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
+            ironwood_join_splits: Vec::new(),
             sapling_spends: vec![[7; 32]],
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [8; 32],
@@ -1282,7 +1294,6 @@ fn every_pool_record() -> CompactBlockRecord {
             }],
             orchard_actions: vec![action(11)],
             ironwood_actions: vec![action(12)],
-            ironwood_bundle_variant: 0,
         }],
         end_tree_sizes: TreeSizes { sapling: 13, orchard: 14, ironwood: 15 },
     }

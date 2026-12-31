@@ -196,7 +196,7 @@ impl CompactService {
         self
     }
 
-    /// Serves `CompactTx.ironwoodOpaquePayloads` from the uncompressed `ironwood_payloads` LMDB
+    /// Serves `CompactIronwoodOutput.opaquePayload` from the uncompressed `ironwood_payloads` LMDB
     /// table or volatile head in `GetBlockRange` and `GetMempoolTx`, and sets
     /// `LightdInfo.ironwoodJoinSplitPayloadSupport` when `enabled` is set and coverage is complete.
     /// Off by default.

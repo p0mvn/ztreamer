@@ -13,7 +13,7 @@ use zakura_chain::{
 };
 use ztreamer_chain::{
     parser::parse_transaction_with_payloads,
-    types::{CompactShieldedAction, CompactTransaction},
+    types::{CompactShieldedAction, CompactTransaction, IronwoodTxPayloads},
 };
 use ztreamer_protocol::proto;
 
@@ -180,6 +180,50 @@ impl PoolSelection {
     }
 }
 
+fn fill_outputs(tx: &mut proto::CompactTx, entry: &IronwoodTxPayloads) -> Result<(), Status> {
+    let count: usize = tx.ironwood_join_splits.iter().map(|r| r.outputs.len()).sum();
+    if count == 0 || count != entry.action_count as usize {
+        return Err(Status::internal(
+            "ironwood payload action_count does not match JoinSplit outputs",
+        ));
+    }
+    let payloads = entry
+        .try_to_vec_of_bytes()
+        .map_err(|e| Status::internal(format!("corrupt ironwood payload entry: {e}")))?;
+    for (output, payload) in
+        tx.ironwood_join_splits.iter_mut().flat_map(|r| &mut r.outputs).zip(payloads)
+    {
+        output.opaque_payload = payload;
+    }
+    Ok(())
+}
+
+fn project_records(tx: &mut proto::CompactTx, pools: PoolSelection, nullifiers: bool) {
+    if !pools.ironwood && (!pools.ironwood_opaque_payloads || nullifiers) {
+        tx.ironwood_join_splits.clear();
+        tx.ironwood_bundle_variant = 0;
+        return;
+    }
+    for record in &mut tx.ironwood_join_splits {
+        if nullifiers {
+            record.outputs.clear();
+        }
+        if !pools.ironwood {
+            record.nullifiers.clear();
+        }
+        for output in &mut record.outputs {
+            if !pools.ironwood {
+                output.cmx.clear();
+                output.ephemeral_key.clear();
+                output.ciphertext.clear();
+            }
+            if !pools.ironwood_opaque_payloads {
+                output.opaque_payload.clear();
+            }
+        }
+    }
+}
+
 /// Project in place: discarded pools need no second record/object graph.
 pub(crate) fn project_block(
     mut block: proto::CompactBlock,
@@ -199,14 +243,8 @@ pub(crate) fn project_block(
         }
         if !pools.ironwood {
             tx.ironwood_actions.clear();
-            tx.ironwood_spend_nullifiers.clear();
         }
-        if !pools.ironwood_opaque_payloads || nullifiers {
-            tx.ironwood_opaque_payloads.clear();
-        }
-        if nullifiers || (!pools.ironwood && !pools.ironwood_opaque_payloads) {
-            tx.ironwood_bundle_variant = 0;
-        }
+        project_records(tx, pools, nullifiers);
         if nullifiers {
             for action in tx.actions.iter_mut().chain(&mut tx.ironwood_actions) {
                 action.cmx.clear();
@@ -223,10 +261,9 @@ pub(crate) fn project_block(
             !tx.spends.is_empty()
                 || !tx.outputs.is_empty()
                 || !tx.orchard_spend_nullifiers.is_empty()
-                || !tx.ironwood_spend_nullifiers.is_empty()
+                || !tx.ironwood_join_splits.is_empty()
                 || !tx.actions.is_empty()
                 || !tx.ironwood_actions.is_empty()
-                || !tx.ironwood_opaque_payloads.is_empty()
         });
     }
     block
@@ -267,16 +304,9 @@ pub(crate) fn compact_one_mempool_tx(
     if pools.ironwood_opaque_payloads
         && let Some(payloads) = ironwood_payloads
     {
-        let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
-            txid: txid.0.to_vec(),
-            fee: parsed.fee,
-            ironwood_bundle_variant: parsed.ironwood_bundle_variant,
-            ..Default::default()
-        });
-        compact_tx.ironwood_opaque_payloads = payloads.try_to_vec_of_bytes().map_err(|error| {
-            Status::internal(format!("mempool tx {txid} has invalid opaque payload: {error}"))
-        })?;
-        compact_tx.ironwood_bundle_variant = parsed.ironwood_bundle_variant;
+        let tx = compact_tx.get_or_insert_with(|| parsed.to_proto());
+        fill_outputs(tx, &payloads)?;
+        project_records(tx, pools, false);
     }
     if pools.needs_transparent() {
         let transaction = transaction::Transaction::zcash_deserialize(bytes)
@@ -361,8 +391,8 @@ fn convert_transaction(
     } else {
         Vec::new()
     };
-    let ironwood_spend_nullifiers = if pools.ironwood {
-        transaction.ironwood_spend_nullifiers.iter().map(|nf| nf.to_vec()).collect()
+    let ironwood_join_splits = if pools.ironwood || pools.ironwood_opaque_payloads {
+        transaction.compact_records()
     } else {
         Vec::new()
     };
@@ -374,7 +404,7 @@ fn convert_transaction(
     (!spends.is_empty()
         || !outputs.is_empty()
         || !orchard_spend_nullifiers.is_empty()
-        || !ironwood_spend_nullifiers.is_empty()
+        || !ironwood_join_splits.is_empty()
         || !actions.is_empty()
         || !ironwood_actions.is_empty())
     .then(|| proto::CompactTx {
@@ -385,10 +415,10 @@ fn convert_transaction(
         outputs,
         actions,
         orchard_spend_nullifiers,
-        ironwood_spend_nullifiers,
+        ironwood_join_splits,
         ironwood_actions,
         ironwood_bundle_variant: if pools.ironwood || pools.ironwood_opaque_payloads {
-            transaction.ironwood_bundle_variant
+            transaction.ironwood_bundle_variant()
         } else {
             0
         },

@@ -171,7 +171,7 @@ impl BlockTransactions {
             .ok_or(overflow)?;
         self.ironwood_additions = self
             .ironwood_additions
-            .checked_add(transaction.ironwood_actions.len())
+            .checked_add(transaction.ironwood_outputs().count())
             .ok_or(overflow)?;
         if transaction.has_payload() {
             self.transactions.push(transaction);
@@ -435,12 +435,11 @@ pub fn parse_zakura_block(
                 txid: transaction.hash(),
                 fee,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
+                ironwood_join_splits: Vec::new(),
                 sapling_spends,
                 sapling_outputs,
                 orchard_actions,
                 ironwood_actions,
-                ironwood_bundle_variant: 0,
             },
             None,
         )?;
@@ -521,12 +520,11 @@ fn parse_transaction_from(
         txid,
         fee: 0,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_spend_nullifiers: Vec::new(),
+        ironwood_join_splits: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),
         ironwood_actions: Vec::new(),
-        ironwood_bundle_variant: 0,
     };
     let mut ironwood_payloads = None;
 

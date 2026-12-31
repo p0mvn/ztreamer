@@ -162,7 +162,7 @@ struct DaemonArgs {
     #[arg(long)]
     pq_compact_support: bool,
 
-    /// Serve CompactTx.ironwoodOpaquePayloads from the uncompressed ironwood_payloads LMDB table
+    /// Serve CompactIronwoodOutput.opaquePayload from the uncompressed ironwood_payloads LMDB table
     /// or volatile head in GetBlockRange and GetMempoolTx, and report
     /// LightdInfo.ironwoodJoinSplitPayloadSupport = true. Off by default.
     #[arg(long)]

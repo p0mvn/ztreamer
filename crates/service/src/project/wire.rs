@@ -23,8 +23,10 @@ const TX_OUTPUTS: u64 = 5;
 const TX_ACTIONS: u64 = 6;
 const TX_IRONWOOD_ACTIONS: u64 = 9;
 const TX_ORCHARD_SPEND_NULLIFIERS: u64 = 12;
-const TX_IRONWOOD_SPEND_NULLIFIERS: u64 = 13;
-const TX_IRONWOOD_OPAQUE_PAYLOADS: u64 = 14;
+const TX_JOIN_SPLITS: u64 = 16;
+const RECORD_NULLIFIER: u64 = 1;
+const RECORD_OUTPUT: u64 = 2;
+const OUTPUT_PAYLOAD: u64 = 4;
 const TX_IRONWOOD_BUNDLE_VARIANT: u64 = 15;
 const ACTION_NULLIFIER: u64 = 1;
 const EMPTY_CHAIN_METADATA: [u8; 2] = [((BLOCK_CHAIN_METADATA as u8) << 3) | 2, 0];
@@ -40,12 +42,13 @@ pub(crate) struct WireProjector {
     pools: PoolSelection,
     nullifiers: bool,
     tx_buf: Vec<u8>,
+    record_buf: Vec<u8>,
 }
 
 impl WireProjector {
     /// Creates a wire projector for the selected pools and nullifier mode.
     pub(crate) const fn new(pools: PoolSelection, nullifiers: bool) -> Self {
-        Self { pools, nullifiers, tx_buf: Vec::new() }
+        Self { pools, nullifiers, tx_buf: Vec::new(), record_buf: Vec::new() }
     }
 
     /// Projects an encoded compact block as [`super::project_block`] does, without decoding.
@@ -214,7 +217,7 @@ impl WireProjector {
     ) -> Result<TxProjection, CodecError> {
         let mut kept_shielded = false;
         let mut modified = false;
-        let mut payloads_emitted = false;
+        let mut chunks = payload.map(|entry| entry.raw_bytes.chunks_exact(IRONWOOD_OPAQUE_PAYLOAD_BYTES));
         let mut fields = WireFields::new(transaction);
         while let Some(field) = fields.next() {
             let field = field?;
@@ -222,41 +225,11 @@ impl WireProjector {
                 TX_SPENDS => self.pools.sapling,
                 TX_OUTPUTS => self.pools.sapling && !self.nullifiers,
                 TX_ACTIONS | TX_ORCHARD_SPEND_NULLIFIERS => self.pools.orchard,
-                TX_IRONWOOD_ACTIONS | TX_IRONWOOD_SPEND_NULLIFIERS => self.pools.ironwood,
-                TX_IRONWOOD_OPAQUE_PAYLOADS => {
-                    let field_start = transaction.len() - fields.remaining() - field.bytes.len();
-                    if !modified {
-                        self.tx_buf.clear();
-                        self.tx_buf.extend_from_slice(&transaction[..field_start]);
-                        modified = true;
-                    }
-                    continue;
-                }
+                TX_IRONWOOD_ACTIONS => self.pools.ironwood,
+                TX_JOIN_SPLITS => self.pools.ironwood || chunks.is_some(),
                 TX_IRONWOOD_BUNDLE_VARIANT => {
                     let field_start = transaction.len() - fields.remaining() - field.bytes.len();
-                    // Emit field 14 immediately before field 15 so the wire encoding matches
-                    // Prost's ascending field-number order byte-for-byte.
-                    if let Some(entry) = payload
-                        && !payloads_emitted
-                    {
-                        if !modified {
-                            self.tx_buf.clear();
-                            self.tx_buf.extend_from_slice(&transaction[..field_start]);
-                            modified = true;
-                        }
-                        for chunk in entry.raw_bytes.as_chunks::<IRONWOOD_OPAQUE_PAYLOAD_BYTES>().0
-                        {
-                            WireField::write_len(
-                                TX_IRONWOOD_OPAQUE_PAYLOADS,
-                                chunk,
-                                &mut self.tx_buf,
-                            );
-                        }
-                        kept_shielded = true;
-                        payloads_emitted = true;
-                    }
-                    let keep_variant = !self.nullifiers
-                        && (self.pools.ironwood || self.pools.ironwood_opaque_payloads);
+                    let keep_variant = self.pools.ironwood || chunks.is_some();
                     if !keep_variant {
                         if !modified {
                             self.tx_buf.clear();
@@ -285,37 +258,44 @@ impl WireProjector {
                 continue;
             }
             kept_shielded = true;
-            if !self.nullifiers
-                || matches!(
-                    field.number,
-                    TX_SPENDS | TX_ORCHARD_SPEND_NULLIFIERS | TX_IRONWOOD_SPEND_NULLIFIERS
-                )
-            {
+            if !(self.nullifiers || field.number == TX_JOIN_SPLITS && chunks.is_some()) || matches!(field.number, TX_SPENDS | TX_ORCHARD_SPEND_NULLIFIERS) {
                 if modified {
                     self.tx_buf.extend_from_slice(field.bytes);
                 }
                 continue;
             }
-            let nullifier = extract_action_nullifier(field.value)?;
+
             if !modified {
                 self.tx_buf.clear();
                 self.tx_buf.extend_from_slice(&transaction[..field_start]);
                 modified = true;
             }
-            WireField::write_len(field.number, nullifier, &mut self.tx_buf);
-        }
-        if let Some(entry) = payload
-            && !payloads_emitted
-        {
-            if !modified {
-                self.tx_buf.clear();
-                self.tx_buf.extend_from_slice(transaction);
-                modified = true;
+            if field.number == TX_JOIN_SPLITS {
+                self.record_buf.clear();
+                for part in WireFields::new(field.value) {
+                    let part = part?;
+                    match part.number {
+                        RECORD_NULLIFIER if self.pools.ironwood => self.record_buf.extend_from_slice(part.bytes),
+                        RECORD_OUTPUT if !self.nullifiers => {
+                            let bytes = chunks.as_mut().and_then(Iterator::next).ok_or(CodecError::InvalidRecord)?;
+                            let compact = if self.pools.ironwood { part.value } else { &[] };
+                            let len = compact.len() + prost::encoding::key_len(OUTPUT_PAYLOAD as u32) + prost::encoding::encoded_len_varint(bytes.len() as u64) + bytes.len();
+                            prost::encoding::encode_varint(RECORD_OUTPUT << 3 | 2, &mut self.record_buf);
+                            prost::encoding::encode_varint(len as u64, &mut self.record_buf);
+                            self.record_buf.extend_from_slice(compact);
+                            WireField::write_len(OUTPUT_PAYLOAD, bytes, &mut self.record_buf);
+                        }
+                        _ => {}
+                    }
+                }
+                WireField::write_len(TX_JOIN_SPLITS, &self.record_buf, &mut self.tx_buf);
+            } else {
+                WireField::write_len(
+                    field.number,
+                    extract_action_nullifier(field.value)?,
+                    &mut self.tx_buf,
+                );
             }
-            for chunk in entry.raw_bytes.as_chunks::<IRONWOOD_OPAQUE_PAYLOAD_BYTES>().0 {
-                WireField::write_len(TX_IRONWOOD_OPAQUE_PAYLOADS, chunk, &mut self.tx_buf);
-            }
-            kept_shielded = true;
         }
         // As in `project_block`, a nullifier projection keeps each transaction.
         if !kept_shielded && !self.nullifiers {
@@ -337,7 +317,7 @@ enum TxProjection {
 #[derive(Clone, Copy)]
 struct TxIronwoodMeta {
     tx_index: u64,
-    ironwood_actions: usize,
+    join_split_outputs: usize,
     bundle_variant: u32,
 }
 
@@ -360,13 +340,17 @@ fn validate_payload_order(
 
 fn inspect_tx_ironwood(transaction: &[u8]) -> Result<TxIronwoodMeta, CodecError> {
     let mut tx_index = 0u64;
-    let mut ironwood_actions = 0usize;
+    let mut join_split_outputs = 0usize;
     let mut bundle_variant = 0u32;
     for field in WireFields::new(transaction) {
         let field = field?;
         match field.number {
             TX_INDEX => tx_index = field.varint_value()?,
-            TX_IRONWOOD_ACTIONS => ironwood_actions += 1,
+            TX_JOIN_SPLITS => {
+                for part in WireFields::new(field.value) {
+                    if part?.number == RECORD_OUTPUT { join_split_outputs += 1; }
+                }
+            }
             TX_IRONWOOD_BUNDLE_VARIANT => {
                 bundle_variant =
                     u32::try_from(field.varint_value()?).map_err(|_| CodecError::InvalidRecord)?;
@@ -374,7 +358,7 @@ fn inspect_tx_ironwood(transaction: &[u8]) -> Result<TxIronwoodMeta, CodecError>
             _ => {}
         }
     }
-    Ok(TxIronwoodMeta { tx_index, ironwood_actions, bundle_variant })
+    Ok(TxIronwoodMeta { tx_index, join_split_outputs, bundle_variant })
 }
 
 fn match_tx_payload<'a>(
@@ -392,10 +376,10 @@ fn match_tx_payload<'a>(
                 meta.tx_index
             ))
         })?;
-        if entry.action_count as usize != meta.ironwood_actions {
+        if entry.action_count as usize != meta.join_split_outputs {
             return Err(Status::internal(format!(
-                "block {height} tx {}: ironwood payload action_count {} != ironwoodActions len {}",
-                meta.tx_index, entry.action_count, meta.ironwood_actions
+                "block {height} tx {}: ironwood payload action_count {} != JoinSplit output count {}",
+                meta.tx_index, entry.action_count, meta.join_split_outputs
             )));
         }
         let len = usize::from(entry.payload_len);

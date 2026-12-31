@@ -117,7 +117,7 @@ fn prepared(height: u32) -> ParsedCompactBlock {
 fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCompactBlock {
     use ztreamer_chain::types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloads};
 
-    let count = height % 3; // Empty, light, and heavier blocks; all three pools.
+    let count = if with_ironwood_payloads && !height.is_multiple_of(3) { 2 } else { height % 3 }; // Empty, light, and heavier blocks; all three pools.
     let action = CompactShieldedAction {
         nullifier: hash(height).0,
         commitment: [3; 32],
@@ -147,7 +147,14 @@ fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCo
             txid: transaction::Hash(hash(height).0),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
+            ironwood_join_splits: if ironwood_bundle_variant == 1 {
+                vec![ztreamer_chain::types::CompactJoinSplit {
+                    outputs: vec![action; 2],
+                    unpaired: vec![],
+                }]
+            } else {
+                vec![]
+            },
             sapling_spends: vec![hash(height).0],
             sapling_outputs: vec![
                 CompactSaplingOutput {
@@ -158,8 +165,11 @@ fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCo
                 count as usize
             ],
             orchard_actions: vec![action; count as usize],
-            ironwood_actions: vec![action; count as usize],
-            ironwood_bundle_variant,
+            ironwood_actions: if ironwood_bundle_variant == 1 {
+                vec![]
+            } else {
+                vec![action; count as usize]
+            },
         }]
     };
     ParsedCompactBlock {

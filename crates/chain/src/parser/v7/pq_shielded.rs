@@ -1,7 +1,7 @@
 //! Project NU9 withdrawals, key switches and payments into compact blocks.
 use crate::{
-    epk_shift::shifted_ephemeral_key,
     parser::{COMPACT_CIPHERTEXT_BYTES, MAX_TRANSACTION_BYTES, TransactionParseError},
+    types::CompactJoinSplit,
     types::{
         CompactShieldedAction, CompactTransaction, IRONWOOD_OPAQUE_PAYLOAD_BYTES,
         IronwoodTxPayloads,
@@ -48,38 +48,32 @@ pub(crate) fn parse(
         // Common decodes the transparent coins. Only encrypted outputs add tree leaves.
         Operation::Payment { ironwood, .. } => ironwood,
     };
-    // The pairing starts over for each JoinSplit. The remaining inputs spend
-    // notes without creating any new leaves in the commitment tree.
+    let mut raw_bytes =
+        Vec::with_capacity(ironwood.payloads().len() * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
     for record in ironwood.joinsplits() {
-        compact
-            .ironwood_spend_nullifiers
-            .extend(record.nullifiers.iter().skip(record.outputs.len()).map(|nf| nf.to_bytes()));
-    }
-    compact.ironwood_bundle_variant = super::PQ_SHIELDED_VARIANT;
-    let output_count = ironwood.outputs().count();
-    let mut raw_bytes = Vec::with_capacity(output_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
-    for item in ironwood.outputs() {
-        let output = item.output;
-        let ephemeral_key = output.ephemeral_key().0;
-        compact.ironwood_actions.push(CompactShieldedAction {
-            nullifier: item.rho.to_bytes(),
-            commitment: output.cmx().to_bytes(),
-            ephemeral_key_shifted: shifted_ephemeral_key(&ephemeral_key),
-            ephemeral_key,
-            ciphertext: output.enc_ciphertext()[..COMPACT_CIPHERTEXT_BYTES]
-                .try_into()
-                .expect("encrypted note contains compact prefix"),
+        let (paired, rest) = record.nullifiers.split_at(record.outputs.len());
+        let outputs = paired
+            .iter()
+            .zip(&record.outputs)
+            .map(|(nf, output)| CompactShieldedAction {
+                nullifier: nf.to_bytes(),
+                commitment: output.cmx().to_bytes(),
+                ephemeral_key: output.ephemeral_key().0,
+                ephemeral_key_shifted: None,
+                ciphertext: output.enc_ciphertext()[..COMPACT_CIPHERTEXT_BYTES]
+                    .try_into()
+                    .expect("compact prefix"),
+            })
+            .collect();
+        compact.ironwood_join_splits.push(CompactJoinSplit {
+            outputs,
+            unpaired: rest.iter().map(|nf| nf.to_bytes()).collect(),
         });
-        let payload = item.payload.as_bytes();
-        if payload.len() != IRONWOOD_OPAQUE_PAYLOAD_BYTES {
-            return Err(invalid());
-        }
-        raw_bytes.extend_from_slice(payload);
     }
-    if compact.ironwood_actions.is_empty() {
-        return Ok(None);
+    for payload in ironwood.payloads() {
+        raw_bytes.extend_from_slice(payload.as_bytes());
     }
-    let action_count = u32::try_from(compact.ironwood_actions.len())
+    let action_count = u32::try_from(ironwood.payloads().len())
         .map_err(|_| TransactionParseError::LengthLimit { offset })?;
     let payload_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES)
         .expect("IRONWOOD_OPAQUE_PAYLOAD_BYTES fits in u16");

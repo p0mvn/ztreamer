@@ -1755,21 +1755,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "joinsplit-poc"
-version = "0.1.0"
-dependencies = [
- "prost",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
- "zakura-chain",
- "zakura-primitives",
- "ztreamer-chain",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"

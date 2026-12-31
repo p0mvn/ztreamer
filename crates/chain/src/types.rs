@@ -201,6 +201,14 @@ pub struct CompactShieldedAction {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompactJoinSplit {
+    /// One compact output per paired input, in record order.
+    pub outputs: Vec<CompactShieldedAction>,
+    /// The remaining inputs of a key switch, which create no leaves.
+    pub unpaired: Vec<Digest>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompactTransaction {
     pub index: u64,
     pub txid: transaction::Hash,
@@ -209,13 +217,9 @@ pub struct CompactTransaction {
     pub sapling_outputs: Vec<CompactSaplingOutput>,
     /// Orchard key-switch spends in wire order. These spends create no Orchard commitments.
     pub orchard_spend_nullifiers: Vec<Digest>,
-    /// Ironwood spends with no paired output, in record order.
-    pub ironwood_spend_nullifiers: Vec<Digest>,
+    pub ironwood_join_splits: Vec<CompactJoinSplit>,
     pub orchard_actions: Vec<CompactShieldedAction>,
     pub ironwood_actions: Vec<CompactShieldedAction>,
-    /// ZIP 248 bundle variant of the transaction's Ironwood bundle (`1` for `(4, 1)`
-    /// `IronwoodJoinSplit` opaque-payload bundles, `0` otherwise).
-    pub ironwood_bundle_variant: u32,
 }
 
 /// Converts a ZIP 248 v7 fee bundle delta (bundle type 5) into `CompactTx.fee`.
@@ -234,12 +238,22 @@ pub const fn v7_compact_fee(fee_delta: i64, is_coinbase: bool) -> u32 {
 }
 
 impl CompactTransaction {
+    pub fn ironwood_outputs(&self) -> impl Iterator<Item = &CompactShieldedAction> {
+        self.ironwood_actions
+            .iter()
+            .chain(self.ironwood_join_splits.iter().flat_map(|r| &r.outputs))
+    }
+
+    pub fn ironwood_bundle_variant(&self) -> u32 {
+        u32::from(!self.ironwood_join_splits.is_empty())
+    }
+
     /// Whether the transaction has any shielded spends or outputs, including unpaired spends.
     pub(crate) const fn has_payload(&self) -> bool {
         !self.sapling_spends.is_empty()
             || !self.sapling_outputs.is_empty()
             || !self.orchard_spend_nullifiers.is_empty()
-            || !self.ironwood_spend_nullifiers.is_empty()
+            || !self.ironwood_join_splits.is_empty()
             || !self.orchard_actions.is_empty()
             || !self.ironwood_actions.is_empty()
     }

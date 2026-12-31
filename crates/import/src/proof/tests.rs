@@ -44,7 +44,7 @@ fn shielded(height: u32, sapling: &[u64], orchard: &[u64], ironwood: &[u64]) -> 
         txid: transaction::Hash(hash(height).0),
         fee: 0,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_spend_nullifiers: Vec::new(),
+        ironwood_join_splits: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: sapling
             .iter()
@@ -56,7 +56,6 @@ fn shielded(height: u32, sapling: &[u64], orchard: &[u64], ironwood: &[u64]) -> 
             .collect(),
         orchard_actions: orchard.iter().map(action).collect(),
         ironwood_actions: ironwood.iter().map(action).collect(),
-        ironwood_bundle_variant: 0,
     }
 }
 

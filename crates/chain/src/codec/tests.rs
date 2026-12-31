@@ -42,12 +42,11 @@ fn rejects_transactions_without_shielded_data() {
             txid: transaction::Hash([0; 32]),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
+            ironwood_join_splits: Vec::new(),
             sapling_spends: vec![],
             sapling_outputs: vec![],
             orchard_actions: vec![],
             ironwood_actions: vec![],
-            ironwood_bundle_variant: 0,
         }],
     };
     assert_eq!(record.encode(), Err(CodecError::InvalidRecord));
@@ -62,7 +61,7 @@ fn size_bound_covers_header_extremes_and_large_single_pool_transactions() {
                 txid: transaction::Hash([0; 32]),
                 fee: u32::MAX,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
+                ironwood_join_splits: Vec::new(),
                 sapling_spends: if pool == 0 { vec![[0; 32]; count] } else { vec![] },
                 sapling_outputs: if pool == 1 {
                     vec![
@@ -78,7 +77,6 @@ fn size_bound_covers_header_extremes_and_large_single_pool_transactions() {
                 },
                 orchard_actions: if pool == 2 { vec![action(0); count] } else { vec![] },
                 ironwood_actions: if pool == 3 { vec![action(0); count] } else { vec![] },
-                ironwood_bundle_variant: 0,
             };
             let record = CompactBlockRecord {
                 height: u32::MAX,
@@ -109,7 +107,7 @@ fn block_and_range_round_trip() {
         txid: transaction::Hash([3; 32]),
         fee: 20_000,
         orchard_spend_nullifiers: vec![[10; 32], [11; 32]],
-        ironwood_spend_nullifiers: vec![[12; 32]],
+        ironwood_join_splits: Vec::new(),
         sapling_spends: vec![[4; 32]],
         sapling_outputs: vec![CompactSaplingOutput {
             cmu: [5; 32],
@@ -118,7 +116,6 @@ fn block_and_range_round_trip() {
         }],
         orchard_actions: vec![action(8)],
         ironwood_actions: vec![action(9)],
-        ironwood_bundle_variant: 0,
     };
     let first = CompactBlockRecord {
         height: 0,
@@ -217,7 +214,7 @@ fn shifted_keys_round_trip_and_other_lengths_are_refused() {
             txid: transaction::Hash([3; 32]),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
+            ironwood_join_splits: Vec::new(),
             sapling_spends: Vec::new(),
             sapling_outputs: Vec::new(),
             orchard_actions: vec![CompactShieldedAction {
@@ -228,7 +225,6 @@ fn shifted_keys_round_trip_and_other_lengths_are_refused() {
                 ephemeral_key_shifted: None,
                 ..action(9)
             }],
-            ironwood_bundle_variant: 0,
         }],
         end_tree_sizes: TreeSizes { sapling: 0, orchard: 1, ironwood: 1 },
     };
@@ -267,7 +263,7 @@ fn record_tree_meta_decodes_header_time_and_tree_sizes_without_transactions() {
             txid: transaction::Hash([7; 32]),
             fee: 10_000,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
+            ironwood_join_splits: Vec::new(),
             sapling_spends: vec![[1; 32]],
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [2; 32],
@@ -276,7 +272,6 @@ fn record_tree_meta_decodes_header_time_and_tree_sizes_without_transactions() {
             }],
             orchard_actions: vec![action(5)],
             ironwood_actions: vec![],
-            ironwood_bundle_variant: 0,
         }],
         end_tree_sizes: TreeSizes { sapling: 101, orchard: 202, ironwood: 3 },
     };
@@ -382,12 +377,11 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([0; 32]),
                 fee: 0,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
+                ironwood_join_splits: Vec::new(),
                 sapling_spends: vec![[0xaa; 32]],
                 sapling_outputs: Vec::new(),
                 orchard_actions: Vec::new(),
                 ironwood_actions: Vec::new(),
-                ironwood_bundle_variant: 0,
             },
         ),
         (
@@ -397,12 +391,11 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([1; 32]),
                 fee: 127,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
+                ironwood_join_splits: Vec::new(),
                 sapling_spends: Vec::new(),
                 sapling_outputs: vec![sapling_output; 3],
                 orchard_actions: Vec::new(),
                 ironwood_actions: Vec::new(),
-                ironwood_bundle_variant: 0,
             },
         ),
         (
@@ -412,12 +405,11 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([2; 32]),
                 fee: 128,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
+                ironwood_join_splits: Vec::new(),
                 sapling_spends: Vec::new(),
                 sapling_outputs: Vec::new(),
                 orchard_actions: vec![unshifted, shifted_zero, shifted_nonzero],
                 ironwood_actions: Vec::new(),
-                ironwood_bundle_variant: 0,
             },
         ),
         (
@@ -427,12 +419,11 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([3; 32]),
                 fee: u32::MAX,
                 orchard_spend_nullifiers: vec![[10; 32], [11; 32]],
-                ironwood_spend_nullifiers: vec![[12; 32]],
+                ironwood_join_splits: Vec::new(),
                 sapling_spends: Vec::new(),
                 sapling_outputs: Vec::new(),
                 orchard_actions: Vec::new(),
                 ironwood_actions: vec![shifted_nonzero, unshifted, shifted_zero],
-                ironwood_bundle_variant: 0,
             },
         ),
         (
@@ -442,12 +433,11 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([4; 32]),
                 fee: 10_000,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
+                ironwood_join_splits: Vec::new(),
                 sapling_spends: vec![[1; 32], [2; 32]],
                 sapling_outputs: vec![sapling_output],
                 orchard_actions: vec![unshifted, shifted_nonzero],
                 ironwood_actions: vec![shifted_zero, unshifted],
-                ironwood_bundle_variant: 0,
             },
         ),
     ];
@@ -472,12 +462,11 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
             txid: transaction::Hash([i as u8; 32]),
             fee: if i % 3 == 0 { 0 } else { (i as u32) * 1_000 },
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
+            ironwood_join_splits: Vec::new(),
             sapling_spends: if i % 2 == 0 { vec![[i as u8; 32]] } else { Vec::new() },
             sapling_outputs: if i % 2 == 1 { vec![sapling_output] } else { Vec::new() },
             orchard_actions: if i % 4 == 0 { vec![shifted_nonzero] } else { Vec::new() },
             ironwood_actions: if i % 5 == 0 { vec![unshifted] } else { Vec::new() },
-            ironwood_bundle_variant: 0,
         })
         .collect();
     assert_wire_matches_proto(
@@ -509,12 +498,11 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([0xaa; 32]),
                 fee: 0,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
+                ironwood_join_splits: Vec::new(),
                 sapling_spends: Vec::new(),
                 sapling_outputs: Vec::new(),
                 orchard_actions: Vec::new(),
                 ironwood_actions: Vec::new(),
-                ironwood_bundle_variant: 0,
             },
             shaped_txs[4].1.clone(),
         ],
@@ -594,12 +582,11 @@ fn direct_encode_matches_prost_on_generated_block_fuzz_matrix() {
                 txid: transaction::Hash([next() as u8; 32]),
                 fee: if next() % 3 == 0 { 0 } else { next() as u32 },
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
+                ironwood_join_splits: Vec::new(),
                 sapling_spends: spends,
                 sapling_outputs: outputs,
                 orchard_actions,
                 ironwood_actions,
-                ironwood_bundle_variant: 0,
             });
         }
         let record = CompactBlockRecord {
@@ -638,12 +625,11 @@ fn shielded_only_filter_matches_prost_across_many_transactions() {
                             txid: transaction::Hash([i as u8; 32]),
                             fee: (i as u32) * 100,
                             orchard_spend_nullifiers: Vec::new(),
-                            ironwood_spend_nullifiers: Vec::new(),
+                            ironwood_join_splits: Vec::new(),
                             sapling_spends: Vec::new(),
                             sapling_outputs: Vec::new(),
                             orchard_actions: Vec::new(),
                             ironwood_actions: Vec::new(),
-                            ironwood_bundle_variant: 0,
                         }
                     } else {
                         CompactTransaction {
@@ -651,7 +637,7 @@ fn shielded_only_filter_matches_prost_across_many_transactions() {
                             txid: transaction::Hash([i as u8; 32]),
                             fee: if i % 3 == 0 { 0 } else { (i as u32) * 1_000 },
                             orchard_spend_nullifiers: Vec::new(),
-                            ironwood_spend_nullifiers: Vec::new(),
+                            ironwood_join_splits: Vec::new(),
                             sapling_spends: vec![[i as u8; 32]; i % 3],
                             sapling_outputs: vec![sapling_output; (i + 1) % 2],
                             orchard_actions: if i % 4 == 0 { vec![shifted] } else { Vec::new() },
@@ -660,7 +646,6 @@ fn shielded_only_filter_matches_prost_across_many_transactions() {
                             } else {
                                 Vec::new()
                             },
-                            ironwood_bundle_variant: 0,
                         }
                     }
                 })
@@ -708,12 +693,11 @@ fn encode_enforces_exact_max_record_bytes_boundary() {
             txid: transaction::Hash([0x33; 32]),
             fee: u32::MAX,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
+            ironwood_join_splits: Vec::new(),
             sapling_spends: vec![[0x44; 32]; 55_550],
             sapling_outputs: Vec::new(),
             orchard_actions: Vec::new(),
             ironwood_actions: Vec::new(),
-            ironwood_bundle_variant: 0,
         }],
         end_tree_sizes: TreeSizes::default(),
     };
@@ -960,5 +944,26 @@ fn decode_ironwood_payloads_rejects_oversized_count_without_oom() {
     for bytes in [&[0xff, 0xff, 0xff, 0xff][..], &1u32.to_be_bytes()[..], &100u32.to_be_bytes()[..]]
     {
         assert_eq!(decode_ironwood_payloads(bytes), Err(CodecError::Truncated));
+    }
+}
+
+#[test]
+fn join_split_boundaries_survive_index_round_trip() {
+    for bytes in [
+        include_bytes!("../parser/v7/fixtures/orchard-key-switch.bin").as_slice(),
+        include_bytes!("../parser/v7/fixtures/mixed-payment.bin").as_slice(),
+    ] {
+        let tx = crate::parser::parse_transaction(bytes, transaction::Hash([1; 32]), 1).unwrap();
+        let record = crate::test_utils::record(100, vec![tx]);
+        let encoded = record.encode().unwrap();
+        assert_eq!(&encoded[PROTOBUF_ENVELOPE_BYTES..], record.to_proto().encode_to_vec());
+        let restored = CompactBlockRecord::decode(&encoded).unwrap();
+        assert_eq!(restored, record);
+        let wire = restored.to_proto();
+        assert!(wire.vtx[0].ironwood_actions.is_empty());
+        assert_eq!(wire.vtx[0].ironwood_join_splits.len(), 2);
+        let mut stale = encoded;
+        stale[0] -= 2;
+        assert!(CompactBlockRecord::decode(&stale).is_err());
     }
 }
