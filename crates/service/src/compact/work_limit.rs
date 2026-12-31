@@ -31,9 +31,12 @@ use crate::metrics::WorkLimitMetrics;
 /// `--max-concurrent-blockrange` to 200.
 pub const DEFAULT_MAX_CONCURRENT_RANGES: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
-/// The default number of `GetMempoolTx` requests that run at a time. Each one-shot request
-/// fetches and compacts the current mempool snapshot; 32 leaves headroom for bursty wallet polls
-/// while capping concurrent blocking conversions and backend reads.
+/// The default number of `GetMempoolTx` requests that run at a time. Each request fetches and
+/// compacts the current mempool snapshot and holds its slot until its response stream completes,
+/// drops, or hits [`DEFAULT_MEMPOOL_TX_STREAM_IDLE_TIMEOUT`]; 32 leaves headroom for bursty wallet
+/// polls while capping concurrent conversions and retained response buffers.
+///
+/// [`DEFAULT_MEMPOOL_TX_STREAM_IDLE_TIMEOUT`]: crate::DEFAULT_MEMPOOL_TX_STREAM_IDLE_TIMEOUT
 pub const DEFAULT_MAX_CONCURRENT_MEMPOOL: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
 /// The default number of `GetMempoolStream` streams that run at a time. A mempool stream stays

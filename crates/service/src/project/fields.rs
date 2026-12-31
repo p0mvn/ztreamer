@@ -69,6 +69,16 @@ pub(crate) struct WireField<'a> {
 }
 
 impl WireField<'_> {
+    /// Decodes the varint payload of a wire-type-0 field directly from [`Self::bytes`].
+    pub(crate) fn varint_value(&self) -> Result<u64, CodecError> {
+        let mut rest = self.bytes;
+        let key = decode_varint(&mut rest).map_err(|_| CodecError::InvalidRecord)?;
+        if key & 7 != 0 {
+            return Err(CodecError::InvalidRecord);
+        }
+        decode_varint(&mut rest).map_err(|_| CodecError::InvalidRecord)
+    }
+
     /// Writes a length-delimited field with `number` and `value` at the end of `out`.
     pub(crate) fn write_len(number: u64, value: &[u8], out: &mut Vec<u8>) {
         encode_varint(number << 3 | 2, out);

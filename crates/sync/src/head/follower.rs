@@ -1,17 +1,20 @@
 //! The head follower: it keeps the index at the canonical head of a node, and publishes a
 //! [`ServingSnapshot`] after each change.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tokio::sync::watch;
 use tracing::{Instrument, debug, field::Empty, info, warn};
-use ztreamer_chain::codec::CompactBlockRecord;
+use ztreamer_chain::{codec::CompactBlockRecord, types::IronwoodBlockPayloads};
 use ztreamer_index::index::{Index, IndexState};
 
 use super::{
-    CanonicalBlockSource, HeadSyncError, recover_deep_reorg,
-    serving::{Readiness, ServingSnapshot, SnapshotError},
-    sync_head_once,
+    CanonicalBlockSource, HeadSyncError, HeadSyncOutcome, recover_deep_reorg_outcome,
+    serving::{Readiness, ServingSnapshot, SnapshotError, VolatileHead},
+    sync_head_outcome,
 };
 use crate::pipeline::PipelineConfig;
 
@@ -60,7 +63,14 @@ impl std::fmt::Debug for HeadFollower {
 impl HeadFollower {
     /// A follower over `index` that publishes the snapshot of `state` first.
     pub fn new(index: Arc<Index>, state: IndexState) -> Self {
-        let (snapshot, _) = watch::channel(state.into());
+        let durable_ironwood_payloads_through = index
+            .snapshot(state.generation())
+            .ok()
+            .and_then(|snap| snap.ironwood_payloads_through().ok())
+            .flatten();
+        let initial =
+            ServingSnapshot { durable_ironwood_payloads_through, ..ServingSnapshot::from(state) };
+        let (snapshot, _) = watch::channel(initial);
         Self { index, snapshot }
     }
 
@@ -75,6 +85,40 @@ impl HeadFollower {
         state: IndexState,
         volatile_head: Vec<CompactBlockRecord>,
     ) -> Result<(), SnapshotError> {
+        self.publish_volatile_head(
+            state,
+            VolatileHead {
+                blocks: volatile_head,
+                ironwood_payloads: Vec::new(),
+                ironwood_payloads_complete: false,
+            },
+        )
+    }
+
+    /// Publishes the snapshot of `state` with `volatile_head` and its `(4, 1)` Ironwood opaque
+    /// payloads above its durable tip, marking the volatile head payload-complete.
+    pub fn publish_head_with_payloads(
+        &self,
+        state: IndexState,
+        volatile_head: Vec<CompactBlockRecord>,
+        volatile_ironwood_payloads: Vec<IronwoodBlockPayloads>,
+    ) -> Result<(), SnapshotError> {
+        self.publish_volatile_head(
+            state,
+            VolatileHead {
+                blocks: volatile_head,
+                ironwood_payloads: volatile_ironwood_payloads,
+                ironwood_payloads_complete: true,
+            },
+        )
+    }
+
+    /// Publishes the snapshot of `state` with a connected [`VolatileHead`].
+    pub fn publish_volatile_head(
+        &self,
+        state: IndexState,
+        volatile: VolatileHead,
+    ) -> Result<(), SnapshotError> {
         let old = self.snapshot.borrow().clone();
         let deep_reorg = !old.ready
             || old.durable_tip.is_some_and(|old_durable| {
@@ -83,9 +127,31 @@ impl HeadFollower {
                     .is_none_or(|new_durable| new_durable.height < old_durable.height)
             });
         let deep_reorg_epoch = old.deep_reorg_epoch + u64::from(deep_reorg);
-        let snapshot = ServingSnapshot::with_head(state, volatile_head, deep_reorg_epoch)?;
+        let durable_ironwood_payloads_through = self
+            .index
+            .snapshot(state.generation())
+            .ok()
+            .and_then(|snap| snap.ironwood_payloads_through().ok())
+            .flatten();
+        let snapshot = ServingSnapshot::with_volatile(
+            state,
+            durable_ironwood_payloads_through,
+            volatile,
+            deep_reorg_epoch,
+        )?;
         self.snapshot.send_replace(snapshot);
         Ok(())
+    }
+
+    /// Marks the current snapshot fresh after an unchanged source tip poll without reallocating
+    /// or cloning the volatile head or its payloads.
+    fn mark_source_unchanged(&self) {
+        self.snapshot.send_modify(|snapshot| {
+            snapshot.ready = true;
+            snapshot.tip_fresh = true;
+            snapshot.last_source_success = Some(Instant::now());
+            snapshot.source_error = None;
+        });
     }
 
     /// Stops new chain-data requests while a deep replacement is staged.
@@ -123,14 +189,29 @@ impl HeadFollower {
         config: PipelineConfig,
     ) -> Result<IndexState, HeadSyncError> {
         let snapshot = self.snapshot();
-        let result = sync_head_once(&self.index, source, &snapshot.volatile_head, config).await;
+        let result = sync_head_outcome(
+            &self.index,
+            source,
+            &snapshot.volatile_head,
+            &snapshot.volatile_ironwood_payloads,
+            snapshot.volatile_ironwood_payloads_complete,
+            config,
+        )
+        .await;
         if matches!(result, Err(HeadSyncError::DeepReorg { .. })) {
             self.begin_recovery();
         }
-        let (state, head) = result?;
-        self.publish_head(state, head)
-            .expect("head reconciliation must produce a connected snapshot");
-        Ok(state)
+        match result? {
+            HeadSyncOutcome::Unchanged(state) => {
+                self.mark_source_unchanged();
+                Ok(state)
+            }
+            HeadSyncOutcome::Updated { state, volatile } => {
+                self.publish_volatile_head(state, volatile)
+                    .expect("head reconciliation must produce a connected snapshot");
+                Ok(state)
+            }
+        }
     }
 
     /// Stages and publishes a deep replacement while new requests remain disabled.
@@ -149,14 +230,16 @@ impl HeadFollower {
             otel.status_code = Empty,
             otel.status_description = Empty,
         );
-        let recovered = recover_deep_reorg(&self.index, source, &snapshot.volatile_head, config)
-            .instrument(span.clone())
-            .await;
-        let (state, head) = recovered.inspect_err(|error| {
+        let recovered =
+            recover_deep_reorg_outcome(&self.index, source, &snapshot.volatile_head, config)
+                .instrument(span.clone())
+                .await;
+        let (state, volatile) = recovered.inspect_err(|error| {
             span.record("otel.status_code", "ERROR");
             span.record("otel.status_description", tracing::field::display(error));
         })?;
-        self.publish_head(state, head).expect("deep recovery must produce a connected snapshot");
+        self.publish_volatile_head(state, volatile)
+            .expect("deep recovery must produce a connected snapshot");
         Ok(state)
     }
 

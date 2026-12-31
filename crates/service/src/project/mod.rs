@@ -12,7 +12,7 @@ use zakura_chain::{
     transaction,
 };
 use ztreamer_chain::{
-    parser::parse_transaction,
+    parser::parse_transaction_with_payloads,
     types::{CompactShieldedAction, CompactTransaction},
 };
 use ztreamer_protocol::proto;
@@ -30,16 +30,18 @@ pub(crate) struct PoolSelection {
     pub(crate) sapling: bool,
     pub(crate) orchard: bool,
     pub(crate) ironwood: bool,
+    pub(crate) ironwood_opaque_payloads: bool,
 }
 
 impl PoolSelection {
-    /// Every shielded pool, without transparent data.
+    /// Every shielded pool, without transparent or opaque payload data.
     pub(crate) const ALL_SHIELDED: Self = Self {
         transparent: false,
         pq_transparent: false,
         sapling: true,
         orchard: true,
         ironwood: true,
+        ironwood_opaque_payloads: false,
     };
 
     const NONE: Self = Self {
@@ -48,10 +50,16 @@ impl PoolSelection {
         sapling: false,
         orchard: false,
         ironwood: false,
+        ironwood_opaque_payloads: false,
     };
 
     pub(crate) const fn is_all(self) -> bool {
-        !self.transparent && !self.pq_transparent && self.sapling && self.orchard && self.ironwood
+        !self.transparent
+            && !self.pq_transparent
+            && !self.ironwood_opaque_payloads
+            && self.sapling
+            && self.orchard
+            && self.ironwood
     }
 
     /// Upgrades a `[Sapling, Orchard]` selection to [`Self::ALL_SHIELDED`] when `ironwood_active`
@@ -64,6 +72,7 @@ impl PoolSelection {
         if !ironwood_active
             && !self.transparent
             && !self.pq_transparent
+            && !self.ironwood_opaque_payloads
             && self.sapling
             && self.orchard
         {
@@ -87,11 +96,12 @@ impl PoolSelection {
         pool_types: &[i32],
         nullifiers: bool,
         pq_compact_support: bool,
+        ironwood_payload_support: bool,
     ) -> Result<Self, Status> {
         if nullifiers {
             Self::from_nullifiers_request(pool_types)
         } else {
-            Self::from_mempool_request(pool_types, pq_compact_support)
+            Self::from_mempool_request(pool_types, pq_compact_support, ironwood_payload_support)
         }
     }
 
@@ -99,6 +109,7 @@ impl PoolSelection {
     pub(crate) fn from_mempool_request(
         pool_types: &[i32],
         pq_compact_support: bool,
+        ironwood_payload_support: bool,
     ) -> Result<Self, Status> {
         if pool_types.is_empty() {
             return Ok(Self::ALL_SHIELDED);
@@ -112,6 +123,9 @@ impl PoolSelection {
                 Ok(proto::PoolType::Ironwood) => selection.ironwood = true,
                 Ok(proto::PoolType::Transparent) => selection.transparent = true,
                 Ok(proto::PoolType::PqTransparent) => selection.pq_transparent = true,
+                Ok(proto::PoolType::IronwoodOpaquePayloads) => {
+                    selection.ironwood_opaque_payloads = true;
+                }
                 Ok(proto::PoolType::Invalid) | Err(_) => {
                     return Err(Status::invalid_argument(format!("invalid pool type {pool_type}")));
                 }
@@ -122,11 +136,16 @@ impl PoolSelection {
                 "PoolType.PQ_TRANSPARENT is not supported by this server (pqCompactSupport is false)",
             ));
         }
+        if selection.ironwood_opaque_payloads && !ironwood_payload_support {
+            return Err(Status::unimplemented(
+                "PoolType.IRONWOOD_OPAQUE_PAYLOADS is not supported by this server (ironwoodJoinSplitPayloadSupport is false)",
+            ));
+        }
         Ok(selection)
     }
 
-    /// Strips `TRANSPARENT` and `PQ_TRANSPARENT`, then defaults to every shielded pool if none
-    /// remain, per `GetBlockRangeNullifiers` in `lightwallet-protocol` `v0.7.0`.
+    /// Strips `TRANSPARENT`, `PQ_TRANSPARENT`, and `IRONWOOD_OPAQUE_PAYLOADS`, then defaults to
+    /// every shielded pool if none remain, per `GetBlockRangeNullifiers`.
     pub(crate) fn from_nullifiers_request(pool_types: &[i32]) -> Result<Self, Status> {
         let mut selection = Self::NONE;
         let mut any_shielded = false;
@@ -144,7 +163,11 @@ impl PoolSelection {
                     selection.ironwood = true;
                     any_shielded = true;
                 }
-                Ok(proto::PoolType::Transparent | proto::PoolType::PqTransparent) => {}
+                Ok(
+                    proto::PoolType::Transparent
+                    | proto::PoolType::PqTransparent
+                    | proto::PoolType::IronwoodOpaquePayloads,
+                ) => {}
                 Ok(proto::PoolType::Invalid) | Err(_) => {
                     return Err(Status::invalid_argument(format!("invalid pool type {pool_type}")));
                 }
@@ -178,6 +201,12 @@ pub(crate) fn project_block(
             tx.ironwood_actions.clear();
             tx.ironwood_spend_nullifiers.clear();
         }
+        if !pools.ironwood_opaque_payloads || nullifiers {
+            tx.ironwood_opaque_payloads.clear();
+        }
+        if nullifiers || (!pools.ironwood && !pools.ironwood_opaque_payloads) {
+            tx.ironwood_bundle_variant = 0;
+        }
         if nullifiers {
             for action in tx.actions.iter_mut().chain(&mut tx.ironwood_actions) {
                 action.cmx.clear();
@@ -197,6 +226,7 @@ pub(crate) fn project_block(
                 || !tx.ironwood_spend_nullifiers.is_empty()
                 || !tx.actions.is_empty()
                 || !tx.ironwood_actions.is_empty()
+                || !tx.ironwood_opaque_payloads.is_empty()
         });
     }
     block
@@ -208,22 +238,6 @@ pub(crate) fn compact_mempool_txs(
     pools: PoolSelection,
     exclude_txid_suffixes: &[Vec<u8>],
 ) -> Result<Vec<proto::CompactTx>, Status> {
-    compact_mempool_tx_bytes(transactions, pools, exclude_txid_suffixes)
-}
-
-pub(crate) fn compact_mempool_tx_slices(
-    transactions: &[(&[u8], transaction::Hash)],
-    pools: PoolSelection,
-    exclude_txid_suffixes: &[Vec<u8>],
-) -> Result<Vec<proto::CompactTx>, Status> {
-    compact_mempool_tx_bytes(transactions, pools, exclude_txid_suffixes)
-}
-
-fn compact_mempool_tx_bytes<B: AsRef<[u8]>>(
-    transactions: &[(B, transaction::Hash)],
-    pools: PoolSelection,
-    exclude_txid_suffixes: &[Vec<u8>],
-) -> Result<Vec<proto::CompactTx>, Status> {
     let excluded =
         excluded_txids(transactions.iter().map(|(_, txid)| *txid), exclude_txid_suffixes);
     let mut compact = Vec::with_capacity(transactions.len().saturating_sub(excluded.len()));
@@ -231,41 +245,65 @@ fn compact_mempool_tx_bytes<B: AsRef<[u8]>>(
         if excluded.contains(txid) {
             continue;
         }
-        let bytes = bytes.as_ref();
-        let parsed = parse_transaction(bytes, *txid, 0).map_err(|error| {
-            Status::internal(format!("mempool transaction {txid} is unparsable: {error}"))
-        })?;
-        let mut compact_tx = convert_transaction(&parsed, pools);
-        if pools.needs_transparent() {
-            let transaction = transaction::Transaction::zcash_deserialize(bytes)
-                .map_err(|error| Status::internal(error.to_string()))?;
-            let (vin, vout) = if pools.transparent {
-                legacy_transparent_io(&transaction)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let (pq_vin, pq_vout) = if pools.pq_transparent {
-                pq_transparent_io(&transaction)?
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            if !vin.is_empty() || !vout.is_empty() || !pq_vin.is_empty() || !pq_vout.is_empty() {
-                let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
-                    txid: txid.0.to_vec(),
-                    fee: parsed.fee,
-                    ..Default::default()
-                });
-                compact_tx.vin = vin;
-                compact_tx.vout = vout;
-                compact_tx.pq_vin = pq_vin;
-                compact_tx.pq_vout = pq_vout;
-            }
-        }
-        if let Some(transaction) = compact_tx {
-            compact.push(transaction);
+        if let Some(tx) = compact_one_mempool_tx(bytes, *txid, pools)? {
+            compact.push(tx);
         }
     }
     Ok(compact)
+}
+
+/// Projects one raw mempool transaction into a [`proto::CompactTx`] for `pools`, returning `None`
+/// when the transaction carries no data for the selected pools.
+pub(crate) fn compact_one_mempool_tx(
+    bytes: &[u8],
+    txid: transaction::Hash,
+    pools: PoolSelection,
+) -> Result<Option<proto::CompactTx>, Status> {
+    let (parsed, ironwood_payloads) =
+        parse_transaction_with_payloads(bytes, txid, 0).map_err(|error| {
+            Status::internal(format!("mempool transaction {txid} is unparsable: {error}"))
+        })?;
+    let mut compact_tx = convert_transaction(&parsed, pools);
+    if pools.ironwood_opaque_payloads
+        && let Some(payloads) = ironwood_payloads
+    {
+        let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
+            txid: txid.0.to_vec(),
+            fee: parsed.fee,
+            ironwood_bundle_variant: parsed.ironwood_bundle_variant,
+            ..Default::default()
+        });
+        compact_tx.ironwood_opaque_payloads = payloads.try_to_vec_of_bytes().map_err(|error| {
+            Status::internal(format!("mempool tx {txid} has invalid opaque payload: {error}"))
+        })?;
+        compact_tx.ironwood_bundle_variant = parsed.ironwood_bundle_variant;
+    }
+    if pools.needs_transparent() {
+        let transaction = transaction::Transaction::zcash_deserialize(bytes)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let (vin, vout) = if pools.transparent {
+            legacy_transparent_io(&transaction)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (pq_vin, pq_vout) = if pools.pq_transparent {
+            pq_transparent_io(&transaction)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if !vin.is_empty() || !vout.is_empty() || !pq_vin.is_empty() || !pq_vout.is_empty() {
+            let compact_tx = compact_tx.get_or_insert_with(|| proto::CompactTx {
+                txid: txid.0.to_vec(),
+                fee: parsed.fee,
+                ..Default::default()
+            });
+            compact_tx.vin = vin;
+            compact_tx.vout = vout;
+            compact_tx.pq_vin = pq_vin;
+            compact_tx.pq_vout = pq_vout;
+        }
+    }
+    Ok(compact_tx)
 }
 
 pub(crate) fn excluded_txids(
@@ -349,6 +387,11 @@ fn convert_transaction(
         orchard_spend_nullifiers,
         ironwood_spend_nullifiers,
         ironwood_actions,
+        ironwood_bundle_variant: if pools.ironwood || pools.ironwood_opaque_payloads {
+            transaction.ironwood_bundle_variant
+        } else {
+            0
+        },
         ..Default::default()
     })
 }

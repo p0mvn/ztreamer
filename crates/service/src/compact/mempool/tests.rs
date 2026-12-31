@@ -651,10 +651,19 @@ async fn mempool_tx_enforces_shared_work_admission() {
     }
     assert_eq!(backend.calls(), 0);
 
-    // Once free, the permit is released after blocking conversion finishes, so an unconsumed
-    // response stream cannot pin mempool admission slots under slow-reader backpressure.
+    // Once free, an unconsumed response stream continues to hold the mempool admission slot until
+    // it is drained, dropped, or hits its idle timeout.
     drop(held);
-    let unconsumed = enabled.mempool_tx(proto::GetMempoolTxRequest::default()).await.unwrap();
+    let first = enabled.mempool_tx(proto::GetMempoolTxRequest::default()).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let error = enabled.mempool_tx(proto::GetMempoolTxRequest::default()).await.err().unwrap();
+    assert_eq!(started.elapsed(), crate::WORK_ADMISSION_TIMEOUT);
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert!(error.message().contains("mempool"), "{}", error.message());
+
+    let first_items: Vec<_> = first.map(Result::unwrap).collect().await;
+    assert_eq!(first_items.len(), 1);
+
     let started = tokio::time::Instant::now();
     let items: Vec<_> = enabled
         .mempool_tx(proto::GetMempoolTxRequest::default())
@@ -665,9 +674,41 @@ async fn mempool_tx_enforces_shared_work_admission() {
         .await;
     assert_eq!(started.elapsed(), Duration::ZERO);
     assert_eq!(items.len(), 1);
+}
 
-    let first_items: Vec<_> = unconsumed.map(Result::unwrap).collect().await;
-    assert_eq!(first_items.len(), 1);
+#[tokio::test]
+async fn stalled_mempool_tx_stream_releases_permit_on_idle_timeout() {
+    let backend = CountingMempool::new(vec![sapling_tx(), orchard_tx()]);
+    let (base, _snapshots, _dir) = counting_service(backend);
+    let service = base
+        .with_work_limits(WorkLimits::default().with_mempool(NonZeroUsize::new(1)))
+        .with_mempool_tx_stream_idle_timeout(Duration::from_millis(80));
+
+    // Case 1: Client opens a stream and never polls it.
+    let mut never_polled = service.mempool_tx(proto::GetMempoolTxRequest::default()).await.unwrap();
+    let mut replacement = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.mempool_tx(proto::GetMempoolTxRequest::default()),
+    )
+    .await
+    .expect("idle timeout must release mempool permit even when stream is never polled")
+    .unwrap();
+    let err = never_polled.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+
+    // Case 2: Client reads the first item and then stalls without polling the second.
+    let first = replacement.next().await.unwrap().unwrap();
+    assert!(!first.outputs.is_empty());
+    let third = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.mempool_tx(proto::GetMempoolTxRequest::default()),
+    )
+    .await
+    .expect("idle timeout must release mempool permit when client stalls mid-stream")
+    .unwrap();
+    let err = replacement.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    drop(third);
 }
 
 #[tokio::test(start_paused = true)]
@@ -702,4 +743,115 @@ async fn send_transaction_enforces_work_admission() {
     drop(held);
     let response = service.send_transaction(raw(vec![1, 2, 3])).await.unwrap();
     assert_eq!(response.error_code, ztreamer_backend::RPC_DESERIALIZATION_ERROR);
+}
+
+#[tokio::test]
+async fn mempool_tx_gates_and_serves_variant_1_ironwood_opaque_payloads() {
+    let tx_bytes = include_bytes!("../../../../chain/src/parser/v7/fixtures/mixed-payment.bin");
+    let tx = Transaction::zcash_deserialize(tx_bytes.as_slice()).unwrap();
+    let txid = tx.hash();
+    let txid_display = txid.to_string();
+    let tx_hex = hex::encode(tx_bytes);
+    let mock =
+        MockNode::start(move |_, call| match call.body["method"].as_str().unwrap_or_default() {
+            "getblockchaininfo" => {
+                Reply::Result(serde_json::to_value(GetBlockchainInfoResponse::default()).unwrap())
+            }
+            "getblockhash" => Reply::Result(json!(Network::Mainnet.genesis_hash().to_string())),
+            "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
+            "getrawmempool" => Reply::Result(json!([txid_display])),
+            "getrawtransaction" => Reply::Result(json!({ "hex": tx_hex })),
+            _ => Reply::Result(json!([])),
+        })
+        .await;
+    let node = ZakuraClient::new(RpcClient::new(mock.config()).unwrap());
+    let backend = RemoteBackend::connect(node, Network::Mainnet).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let index =
+        Arc::new(Index::open(dir.path(), 10 << 20, "Mainnet", block::Hash([9; 32])).unwrap());
+    let state = index.state().unwrap();
+    let (snapshots, receiver) = watch::channel(ServingSnapshot::from(state));
+    snapshots.send_modify(|snapshot| snapshot.tip_fresh = true);
+    let disabled = CompactService::with_backend(index, receiver, "main", backend);
+    let enabled = disabled.clone().with_ironwood_payload_support(true);
+
+    let unimpl = disabled
+        .mempool_tx(proto::GetMempoolTxRequest {
+            pool_types: vec![proto::PoolType::IronwoodOpaquePayloads as i32],
+            ..Default::default()
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(unimpl.code(), tonic::Code::Unimplemented);
+
+    let combined: Vec<_> = enabled
+        .mempool_tx(proto::GetMempoolTxRequest {
+            pool_types: vec![
+                proto::PoolType::Ironwood as i32,
+                proto::PoolType::IronwoodOpaquePayloads as i32,
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].txid, txid.0);
+    assert_eq!(combined[0].ironwood_bundle_variant, 1);
+    assert_eq!(combined[0].ironwood_actions.len(), 7);
+    assert_eq!(combined[0].ironwood_opaque_payloads.len(), 7);
+    assert!(
+        combined[0]
+            .ironwood_opaque_payloads
+            .iter()
+            .all(|p| p.len() == ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES)
+    );
+
+    let payload_only: Vec<_> = enabled
+        .mempool_tx(proto::GetMempoolTxRequest {
+            pool_types: vec![proto::PoolType::IronwoodOpaquePayloads as i32],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(payload_only.len(), 1);
+    assert_eq!(payload_only[0].ironwood_bundle_variant, 1);
+    assert!(payload_only[0].ironwood_actions.is_empty());
+    assert_eq!(payload_only[0].ironwood_opaque_payloads, combined[0].ironwood_opaque_payloads);
+}
+
+#[tokio::test]
+async fn slow_reading_mempool_tx_stream_releases_permit_at_max_duration() {
+    let backend = CountingMempool::new(vec![sapling_tx(), orchard_tx()]);
+    let (base, _snapshots, _dir) = counting_service(backend);
+    // Idle timeout (200 ms) is longer than max_duration (120 ms): even if the client reads before
+    // the idle timeout, max_duration caps total slot retention.
+    let service = base
+        .with_work_limits(WorkLimits::default().with_mempool(NonZeroUsize::new(1)))
+        .with_mempool_tx_stream_idle_timeout(Duration::from_millis(200))
+        .with_mempool_tx_stream_max_duration(Duration::from_millis(120));
+
+    let mut slow = service.mempool_tx(proto::GetMempoolTxRequest::default()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let first = slow.next().await.unwrap().unwrap();
+    assert!(!first.outputs.is_empty());
+
+    // Without polling the second item until after max_duration, the driver must expire and
+    // release the mempool slot even though the 200 ms idle timer was just reset.
+    let replacement = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.mempool_tx(proto::GetMempoolTxRequest::default()),
+    )
+    .await
+    .expect("max_duration must release mempool permit despite idle-timer reset")
+    .unwrap();
+    let err = slow.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    drop(replacement);
 }

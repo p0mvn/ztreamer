@@ -3,18 +3,17 @@
 
 mod frames;
 mod node;
+mod projected;
 mod range;
 
-use std::{ops::Range, sync::Arc};
+use std::{sync::Arc, time::Duration};
 
-use prost::{Message as _, bytes::Bytes};
+use prost::Message as _;
 use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status};
 use zakura_chain::block;
 use ztreamer_backend::{BlockHandle, StateBackend};
-use ztreamer_chain::codec::{
-    CodecError, EncodedBlockRecord, ProtobufBlockRecord, RecordHeader, StoredBlock,
-};
+use ztreamer_chain::codec::{EncodedBlockRecord, ProtobufBlockRecord, StoredBlock};
 use ztreamer_index::index::IndexError;
 use ztreamer_protocol::{EncodedCompactBlock, EncodedRangeFrames, proto};
 use ztreamer_sync::head::ServingSnapshot;
@@ -22,18 +21,24 @@ use ztreamer_sync::head::ServingSnapshot;
 use self::{
     frames::RangeFrameCursor,
     node::node_block,
-    range::{
-        INITIAL_SLAB_BYTES_PER_BLOCK, RangeCursor, next_slab_bytes_per_block, range_heights,
-        slab_capacity_hint,
-    },
+    projected::ProjectedRangeCursor,
+    range::{RangeCursor, range_heights},
 };
 use super::{
-    BlockKey, CompactService, RpcStream, ensure_ready, reorganized,
+    BlockKey, CompactService, RpcStream, ensure_ready,
+    idle::{StreamTimeouts, idle_guarded_stream},
+    reorganized,
     work_limit::{WorkClass, WorkPermit},
 };
 use crate::project::{
     PoolSelection, TransparentOverlay, WireProjector, add_transparent_txs, project_block,
 };
+
+/// Default no-progress idle timeout for `GetBlockRange` and `GetBlockRangeNullifiers` streams.
+pub const DEFAULT_RANGE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) const RANGE_STREAM_IDLE_TIMEOUT_MESSAGE: &str =
+    "block range stream timed out waiting for client progress";
 
 impl CompactService {
     /// Returns a decoded block, optionally projected to nullifiers.
@@ -118,6 +123,7 @@ impl CompactService {
             &request.get_ref().pool_types,
             nullifiers,
             self.pq_compact_support,
+            self.effective_ironwood_payload_support(&self.snapshot()),
         )?;
         let (start, end) = range_heights(request.get_ref())?;
         if self.range_needs_full_blocks(pools, start, end) {
@@ -129,8 +135,14 @@ impl CompactService {
             pools.upgrade_pre_ironwood(self.range_has_ironwood(start, end))
         };
         let admitted = self.admit_range(request.get_ref()).await?;
-        let stream =
-            RangeFrameCursor::into_stream(Arc::clone(&self.index), admitted, pools, nullifiers);
+        let stream = RangeFrameCursor::into_stream(
+            Arc::clone(&self.index),
+            admitted,
+            pools,
+            nullifiers,
+            self.nu9_activation_height(),
+            self.range_stream_idle_timeout,
+        );
         Ok(EncodedRangeFrames::Frames(Response::new(stream)))
     }
 
@@ -144,6 +156,7 @@ impl CompactService {
             &request.pool_types,
             nullifiers,
             self.pq_compact_support,
+            self.effective_ironwood_payload_support(&self.snapshot()),
         )?;
         let (start, end) = range_heights(&request)?;
         if self.range_needs_full_blocks(pools, start, end) {
@@ -151,18 +164,30 @@ impl CompactService {
                 self.range(request, nullifiers).await?.map(|block| block.map(Into::into)),
             ));
         }
+        self.shielded_encoded_range(request, pools, nullifiers, start, end).await
+    }
+
+    async fn shielded_encoded_range(
+        &self,
+        request: proto::BlockRange,
+        pools: PoolSelection,
+        nullifiers: bool,
+        start: u32,
+        end: u32,
+    ) -> Result<RpcStream<EncodedCompactBlock>, Status> {
         let pools = if nullifiers {
             pools
         } else {
             pools.upgrade_pre_ironwood(self.range_has_ironwood(start, end))
         };
         if !nullifiers && pools.is_all() {
-            return self
-                .range_as(request, |record: EncodedBlockRecord| Ok(record.block))
-                .await
-                .map(|(stream, _)| stream);
+            let (stream, permit) =
+                self.range_as(request, |record: EncodedBlockRecord| Ok(record.block)).await?;
+            return Ok(self.guard_range_stream(stream, permit));
         }
-        self.projected_encoded_range_stream(request, pools, nullifiers).await
+        let (stream, permit) =
+            self.projected_encoded_range_stream(request, pools, nullifiers).await?;
+        Ok(self.guard_range_stream(stream, permit))
     }
 
     /// Streams decoded blocks with the requested pool/nullifier projection.
@@ -175,49 +200,86 @@ impl CompactService {
             &request.pool_types,
             nullifiers,
             self.pq_compact_support,
+            self.effective_ironwood_payload_support(&self.snapshot()),
         )?;
         let (start, end) = range_heights(&request)?;
-        let (blocks, permit) = self
-            .range_as(request, move |record: ProtobufBlockRecord| {
+        if !self.range_needs_full_blocks(pools, start, end) {
+            let encoded =
+                self.shielded_encoded_range(request, pools, nullifiers, start, end).await?;
+            return Ok(Box::pin(encoded.map(|block| {
+                block.and_then(|encoded| {
+                    proto::CompactBlock::decode(encoded.to_bytes()).map_err(|error| {
+                        Status::internal(format!("failed to decode compact block: {error}"))
+                    })
+                })
+            })));
+        }
+        let (blocks, permit) = if pools.ironwood_opaque_payloads && !nullifiers {
+            let (encoded, permit) =
+                self.projected_encoded_range_stream(request, pools, false).await?;
+            let decoded: RpcStream<proto::CompactBlock> = Box::pin(encoded.map(|block| {
+                block.and_then(|encoded| {
+                    proto::CompactBlock::decode(encoded.to_bytes()).map_err(|error| {
+                        Status::internal(format!("failed to decode compact block: {error}"))
+                    })
+                })
+            }));
+            (decoded, permit)
+        } else {
+            self.range_as(request, move |record: ProtobufBlockRecord| {
                 Ok(project_block(record.0, pools, nullifiers))
             })
-            .await?;
-        if !self.range_needs_full_blocks(pools, start, end) {
-            return Ok(blocks);
-        }
+            .await?
+        };
         let backend = Arc::clone(&self.backend);
         let nu8 = self.nu8_activation_height();
         let mut failed = false;
+        let overlay_permit = permit.clone();
         // Transparent and PQ compact data is deliberately fetched on demand, outside the compact
         // index. Obviously this is extremely slow. Transparent scanning is not a recommended use
         // case.
-        Ok(Box::pin(
-            blocks
-                .then(move |block| {
-                    let backend = Arc::clone(&backend);
-                    let permit = permit.clone();
-                    async move {
-                        let block = block?;
-                        let overlay = pools.transparent_overlay(
-                            nu8.is_some_and(|height| (block.height as u32) >= height),
-                        );
-                        if overlay.is_empty() {
-                            return Ok(block);
-                        }
-                        let full = full_block_for(backend.as_ref(), &block).await?;
-                        overlay_transparent(block, full, overlay, permit).await
+        let overlaid = blocks
+            .then(move |block| {
+                let backend = Arc::clone(&backend);
+                let permit = overlay_permit.clone();
+                async move {
+                    let block = block?;
+                    let overlay = pools.transparent_overlay(
+                        nu8.is_some_and(|height| (block.height as u32) >= height),
+                    );
+                    if overlay.is_empty() {
+                        return Ok(block);
                     }
-                })
-                // A failed fetch does not stop the next fetch. Stop the stream at its first
-                // error, as the index stream does.
-                .map_while(move |block| {
-                    if failed {
-                        return None;
-                    }
-                    failed = block.is_err();
-                    Some(block)
-                }),
-        ))
+                    let full = full_block_for(backend.as_ref(), &block).await?;
+                    overlay_transparent(block, full, overlay, permit).await
+                }
+            })
+            // A failed fetch does not stop the next fetch. Stop the stream at its first
+            // error, as the index stream does.
+            .map_while(move |block| {
+                if failed {
+                    return None;
+                }
+                failed = block.is_err();
+                Some(block)
+            });
+        Ok(self.guard_range_stream(overlaid, permit))
+    }
+
+    fn guard_range_stream<T, S>(&self, stream: S, permit: WorkPermit) -> RpcStream<T>
+    where
+        T: Send + 'static,
+        S: tokio_stream::Stream<Item = Result<T, Status>> + Send + 'static,
+    {
+        idle_guarded_stream(
+            stream,
+            permit,
+            StreamTimeouts {
+                idle: self.range_stream_idle_timeout,
+                max_duration: None,
+                message: RANGE_STREAM_IDLE_TIMEOUT_MESSAGE,
+            },
+        )
     }
 
     fn pq_compact_active_at(&self, height: u32) -> bool {
@@ -266,93 +328,21 @@ impl CompactService {
     }
 
     /// Streams wire-projected encoded compact blocks, reading borrowed LMDB slices directly into
-    /// one shared chunk [`Bytes`] slab with a reusable [`WireProjector`].
+    /// one byte-bounded chunk [`Bytes`] slab with a reusable [`WireProjector`].
     async fn projected_encoded_range_stream(
         &self,
         request: proto::BlockRange,
         pools: PoolSelection,
         nullifiers: bool,
-    ) -> Result<RpcStream<EncodedCompactBlock>, Status> {
-        let AdmittedRange { start, end, snapshot, permit } = self.admit_range(&request).await?;
-        let index = Arc::clone(&self.index);
-        let mut cursor = RangeCursor::new(start, end, snapshot.durable_tip.map(|tip| tip.height));
-        // Bound active streams so large ranges do not all compete for throughput.
-        // The permit lasts until the response stream is dropped, including transport
-        // backpressure. Each stream buffers one chunk; its LMDB transaction ends with its
-        // index snapshot, before yielding to the transport.
-        let mut chunk_slab = Bytes::new();
-        let mut slices = Vec::<Range<usize>>::with_capacity(64);
-        let mut slice_index = 0usize;
-        let mut prev_bytes_per_block = INITIAL_SLAB_BYTES_PER_BLOCK;
-        let mut projector = WireProjector::new(pools, nullifiers);
-        let stream: RpcStream<EncodedCompactBlock> =
-            Box::pin(tokio_stream::iter(std::iter::from_fn(move || {
-                loop {
-                    let _ = &permit;
-                    if let Some(range) = slices.get(slice_index).cloned() {
-                        slice_index += 1;
-                        return Some(Ok(EncodedCompactBlock::from_encoded(
-                            chunk_slab.slice(range),
-                        )));
-                    }
-                    chunk_slab = Bytes::new();
-                    let (height, chunk_end, durable) = cursor.next_chunk()?;
-                    let block_count = height.abs_diff(chunk_end) as usize + 1;
-                    let mut slab =
-                        Vec::with_capacity(slab_capacity_hint(block_count, prev_bytes_per_block));
-                    slices.clear();
-                    slice_index = 0;
-                    let mut chunk_first: Option<RecordHeader> = None;
-                    let mut chunk_last: Option<RecordHeader> = None;
-                    let result = if durable {
-                        index.latest().and_then(|index_snapshot| {
-                            index_snapshot.read_encoded_blocks(height, chunk_end, |record| {
-                                chunk_first.get_or_insert(record.header);
-                                chunk_last = Some(record.header);
-                                let offset = slab.len();
-                                projector.project_into(record.payload, &mut slab)?;
-                                slices.push(offset..slab.len());
-                                Ok(true)
-                            })
-                        })
-                    } else {
-                        let ascending = cursor.ascending();
-                        (0..=height.abs_diff(chunk_end)).try_for_each(|offset| {
-                            let height = if ascending { height + offset } else { height - offset };
-                            let record =
-                                snapshot.volatile(height).ok_or(IndexError::Coverage { height })?;
-                            let header = RecordHeader::from_record(record);
-                            chunk_first.get_or_insert(header);
-                            chunk_last = Some(header);
-                            let projected = project_block(record.to_proto(), pools, nullifiers);
-                            let start_offset = slab.len();
-                            projected
-                                .encode(&mut slab)
-                                .map_err(|_| IndexError::from(CodecError::Length))?;
-                            slices.push(start_offset..slab.len());
-                            Ok(())
-                        })
-                    };
-                    if let Err(error) = result {
-                        slices.clear();
-                        return Some(Err(cursor.map_read_error(error, durable)));
-                    }
-                    if let Some(first) = chunk_first
-                        && let Err(status) =
-                            cursor.check_continuity(first.height, first.hash, first.previous_hash)
-                    {
-                        slices.clear();
-                        return Some(Err(status));
-                    }
-                    if let Some(header) = chunk_last {
-                        cursor.record_last(header.hash, header.previous_hash);
-                    }
-                    cursor.advance(chunk_end);
-                    prev_bytes_per_block = next_slab_bytes_per_block(slab.len(), block_count);
-                    chunk_slab = Bytes::from(slab);
-                }
-            })));
-        Ok(stream)
+    ) -> Result<(RpcStream<EncodedCompactBlock>, WorkPermit), Status> {
+        let admitted = self.admit_range(&request).await?;
+        Ok(ProjectedRangeCursor::into_stream_and_permit(
+            Arc::clone(&self.index),
+            admitted,
+            pools,
+            nullifiers,
+            self.nu9_activation_height(),
+        ))
     }
 
     async fn range_as<T: StoredBlock + Send + 'static, B: Send + 'static>(
@@ -361,17 +351,15 @@ impl CompactService {
         project: impl Fn(T) -> Result<B, Status> + Send + 'static,
     ) -> Result<(RpcStream<B>, WorkPermit), Status> {
         let AdmittedRange { start, end, snapshot, permit } = self.admit_range(&request).await?;
-        let stream_permit = permit.clone();
+        let durable_tip = snapshot.durable_tip.map(|tip| tip.height);
+        let volatile = durable_tip
+            .is_none_or(|tip| start.max(end) > tip)
+            .then(|| snapshot.volatile_slice(false));
         let index = Arc::clone(&self.index);
-        let mut cursor = RangeCursor::new(start, end, snapshot.durable_tip.map(|tip| tip.height));
-        // Bound active streams so large ranges do not all compete for throughput.
-        // The permit lasts until the response stream and any detached overlay tasks
-        // are dropped, including transport backpressure. Each stream buffers one chunk;
-        // its LMDB transaction ends with its index snapshot, before yielding to the transport.
+        let mut cursor = RangeCursor::new(start, end, durable_tip);
         let mut records = Vec::<T>::new().into_iter();
         let stream: RpcStream<B> = Box::pin(tokio_stream::iter(std::iter::from_fn(move || {
             loop {
-                let _ = &stream_permit;
                 if let Some(record) = records.next() {
                     cursor.record_last(record.hash(), record.previous_hash());
                     let block = project(record);
@@ -391,11 +379,16 @@ impl CompactService {
                         })
                     })
                 } else {
+                    let Some(volatile) = &volatile else {
+                        return Some(Err(
+                            cursor.map_read_error(IndexError::Coverage { height }, false)
+                        ));
+                    };
                     let ascending = cursor.ascending();
                     (0..=height.abs_diff(chunk_end)).try_for_each(|offset| {
                         let height = if ascending { height + offset } else { height - offset };
                         chunk.push(T::from_record(
-                            snapshot.volatile(height).ok_or(IndexError::Coverage { height })?,
+                            volatile.block(height).ok_or(IndexError::Coverage { height })?,
                         ));
                         Ok(())
                     })
@@ -423,6 +416,22 @@ pub(crate) struct AdmittedRange {
     pub(crate) end: u32,
     pub(crate) snapshot: ServingSnapshot,
     pub(crate) permit: WorkPermit,
+}
+
+/// Returns `true` when durable `(4, 1)` Ironwood opaque payload coverage reaches
+/// `required_through`, either via the verified LMDB watermark or because `required_through` is
+/// strictly below a scheduled NU9 activation height.
+pub(crate) const fn durable_ironwood_payloads_covered(
+    nu9_activation: Option<u32>,
+    through: Option<u32>,
+    required_through: u32,
+) -> bool {
+    if let Some(through) = through
+        && through >= required_through
+    {
+        return true;
+    }
+    matches!(nu9_activation, Some(activation) if required_through < activation)
 }
 
 async fn full_block_for(

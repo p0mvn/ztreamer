@@ -1396,3 +1396,146 @@ fn recovery_format_mismatch_clears_and_rebuilds_and_continuity_checks_recovery_t
     }
     assert!(matches!(index.latest().unwrap().verify_continuity(), Err(IndexError::Metadata)));
 }
+
+#[test]
+fn ironwood_payloads_store_only_v1_blocks_and_unwind_on_reorg() {
+    use ztreamer_chain::{test_utils::parsed, types::IronwoodTxPayloads};
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = open_index(dir.path());
+    let mut blocks: Vec<_> = (0..=10).map(|height| parsed(record(height, Vec::new()))).collect();
+    // Block 4 and block 7 both carry fixed-width (4, 1) IronwoodJoinSplit payloads.
+    let p4 = IronwoodTxPayloads {
+        tx_index: 2,
+        action_count: 2,
+        payload_len: ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
+        raw_bytes: (0..2 * ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES)
+            .map(|i| (i & 0xff) as u8)
+            .collect(),
+    };
+    let p7 = IronwoodTxPayloads {
+        tx_index: 1,
+        action_count: 3,
+        payload_len: ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
+        raw_bytes: vec![0x5a; 3 * ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES],
+    };
+    blocks[4].ironwood_payloads = vec![p4.clone()];
+    blocks[7].ironwood_payloads = vec![p7.clone()];
+
+    let mut builder = OrderedBuilder::new(index.state().unwrap(), 1_000_000).unwrap();
+    for block in blocks {
+        builder.push(block).unwrap();
+    }
+    let batch = builder.build_batch(Some(10), None, 1_000_000).unwrap().unwrap();
+    let state = index.write(batch).unwrap();
+
+    let snap = index.latest().unwrap();
+    for h in 0..=10 {
+        match h {
+            4 => assert_eq!(snap.ironwood_payloads(h).unwrap(), Some(vec![p4.clone()])),
+            7 => assert_eq!(snap.ironwood_payloads(h).unwrap(), Some(vec![p7.clone()])),
+            _ => assert_eq!(snap.ironwood_payloads(h).unwrap(), None),
+        }
+    }
+    drop(snap);
+    // Only 2 rows stored in ironwood_payloads (0 rows for all other heights).
+    let txn = index.env.read_txn().unwrap();
+    assert_eq!(index.tables.ironwood_payloads.len(&txn).unwrap(), 2);
+    drop(txn);
+
+    // Reorg back to height 5 removes block 7's payload row while preserving block 4's row.
+    let replacement: Vec<_> = (6..=8)
+        .map(|h| {
+            let mut r = record(h, Vec::new());
+            r.hash.0[31] ^= 0xaa;
+            r.previous_hash = if h == 6 {
+                record(5, Vec::new()).hash
+            } else {
+                let mut p = record(h - 1, Vec::new()).hash;
+                p.0[31] ^= 0xaa;
+                p
+            };
+            r
+        })
+        .collect();
+    index
+        .replace_mutable_suffix_with_payloads(
+            state.generation(),
+            BlockId::new(5, record(5, Vec::new()).hash),
+            replacement,
+            &[],
+            true,
+            None,
+        )
+        .unwrap();
+
+    let snap = index.latest().unwrap();
+    assert_eq!(snap.ironwood_payloads(4).unwrap(), Some(vec![p4]));
+    assert_eq!(snap.ironwood_payloads(7).unwrap(), None);
+}
+
+#[test]
+fn seed_pre_nu9_coverage_allows_imported_index_to_cross_nu9_activation() {
+    use ztreamer_chain::{
+        codec::encode_range,
+        types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodBlockPayloads, IronwoodTxPayloads},
+    };
+    use ztreamer_snapshot::manifest_entry::ManifestEntry;
+
+    use super::range_meta::{RangeMeta, VerifyState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = open_index(dir.path());
+    let records: Vec<_> = (0..RANGE_SIZE).map(|height| record(height, Vec::new())).collect();
+    let blob = encode_range(&records).unwrap();
+    let meta = RangeMeta {
+        entry: ManifestEntry::from_records_and_blob(&records, &blob),
+        state: VerifyState::Unverified,
+        verified_by: None,
+        verified_at: None,
+        attested: None,
+        sampled_heights: Vec::new(),
+    };
+    let state = index.install_sealed_range(0, &blob, &meta).unwrap();
+    assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), None);
+
+    // If NU9 was already active at or below the durable tip (RANGE_SIZE - 1), seeding refuses.
+    assert!(!index.seed_pre_nu9_ironwood_payloads_coverage(RANGE_SIZE - 1).unwrap());
+    assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), None);
+
+    // With NU9 activating at RANGE_SIZE, every imported block is pre-NU9, so seeding initializes
+    // coverage to RANGE_SIZE - 1 and subsequent complete appends advance seamlessly across NU9.
+    assert!(index.seed_pre_nu9_ironwood_payloads_coverage(RANGE_SIZE).unwrap());
+    assert!(!index.seed_pre_nu9_ironwood_payloads_coverage(RANGE_SIZE).unwrap());
+    assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), Some(RANGE_SIZE - 1));
+
+    let p_nu9 = IronwoodTxPayloads {
+        tx_index: 1,
+        action_count: 1,
+        payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
+        raw_bytes: vec![0xab; IRONWOOD_OPAQUE_PAYLOAD_BYTES],
+    };
+    let mut builder = OrderedBuilder::new(state, 4 << 20).unwrap();
+    let mut nu9_block = parsed(record(RANGE_SIZE, Vec::new()));
+    nu9_block.ironwood_payloads = vec![p_nu9.clone()];
+    builder.push(nu9_block).unwrap();
+    let batch = builder.build_batch(Some(RANGE_SIZE), None, 4 << 20).unwrap().unwrap();
+    let next_state = index.write(batch).unwrap();
+
+    let snap = index.latest().unwrap();
+    assert_eq!(snap.ironwood_payloads_through().unwrap(), Some(RANGE_SIZE));
+    assert_eq!(snap.ironwood_payloads(RANGE_SIZE).unwrap(), Some(vec![p_nu9.clone()]));
+
+    // Suffix replacement must refuse payload entries at or below the retained ancestor height.
+    let err = index
+        .replace_mutable_suffix_with_payloads(
+            next_state.generation(),
+            BlockId::new(RANGE_SIZE - 1, record(RANGE_SIZE - 1, Vec::new()).hash),
+            Vec::new(),
+            &[IronwoodBlockPayloads { height: RANGE_SIZE - 1, entries: vec![p_nu9] }],
+            true,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, IndexError::Continuity { height } if height == RANGE_SIZE - 1));
+}

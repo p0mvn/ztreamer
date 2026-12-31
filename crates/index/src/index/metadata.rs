@@ -46,6 +46,11 @@
 //! `"recovery_format"`, UTF-8 bytes: the format and construction identifier of the derived
 //! `recovery_checkpoints` and `recovery_sections` tables. [`Index::open`](super::Index::open)
 //! clears both tables and rewrites this row when it is absent or different.
+//!
+//! `"ironwood_payloads_through"`, 6 bytes: `height (u32) | payload_len (u16)`. The last height
+//! through which `ironwood_payloads` coverage is verified complete, tagged with the active
+//! `IRONWOOD_OPAQUE_PAYLOAD_BYTES` width. An index with no verified payload coverage has no row;
+//! a row tagged with a different payload width is treated as absent.
 
 use heed::{Database, RoTxn, RwTxn, types::Bytes};
 use zakura_chain::block;
@@ -54,12 +59,14 @@ use super::{
     BlockId, ChainIdentity, IndexError, IndexState, PERSIST_DEPTH, RANGE_SIZE, SCHEMA_VERSION,
     SEAL_DEPTH,
 };
-use ztreamer_chain::codec::TreeSizes;
+use ztreamer_chain::{codec::TreeSizes, types::IRONWOOD_OPAQUE_PAYLOAD_BYTES};
 
 const STATE: &[u8] = b"state";
 const IDENTITY: &[u8] = b"identity";
 const TREES: &[u8] = b"trees";
 const RECOVERY_FORMAT: &[u8] = b"recovery_format";
+const IRONWOOD_PAYLOADS_THROUGH: &[u8] = b"ironwood_payloads_through";
+const IRONWOOD_PAYLOADS_THROUGH_BYTES: usize = 6;
 /// Format and construction identifier for `recovery_checkpoints` and `recovery_sections`.
 pub(crate) const RECOVERY_FORMAT_VERSION: &[u8] = b"v1:salt_f57767e1";
 /// The bytes of the identity before the genesis hash: the schema version and the fixed policy.
@@ -128,6 +135,46 @@ impl Metadata {
         format: &[u8],
     ) -> Result<(), IndexError> {
         Ok(self.0.put(txn, RECOVERY_FORMAT, format)?)
+    }
+
+    /// The last height through which `ironwood_payloads` coverage is verified complete for the
+    /// active [`IRONWOOD_OPAQUE_PAYLOAD_BYTES`] width, or `None` if the row is absent or tagged
+    /// with a different payload width.
+    pub(crate) fn get_ironwood_payloads_through(
+        &self,
+        txn: &RoTxn<'_>,
+    ) -> Result<Option<u32>, IndexError> {
+        let Some(bytes) = self.0.get(txn, IRONWOOD_PAYLOADS_THROUGH)? else {
+            return Ok(None);
+        };
+        let bytes: [u8; IRONWOOD_PAYLOADS_THROUGH_BYTES] =
+            bytes.try_into().map_err(|_| IndexError::Metadata)?;
+        let height = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let payload_len = u16::from_be_bytes([bytes[4], bytes[5]]);
+        let expected_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES)
+            .expect("IRONWOOD_OPAQUE_PAYLOAD_BYTES fits in u16");
+        Ok((payload_len == expected_len).then_some(height))
+    }
+
+    /// Writes the last height through which `ironwood_payloads` coverage is verified complete,
+    /// tagged with the active [`IRONWOOD_OPAQUE_PAYLOAD_BYTES`] width. `None` deletes the row.
+    pub(crate) fn put_ironwood_payloads_through(
+        &self,
+        txn: &mut RwTxn<'_>,
+        through: Option<u32>,
+    ) -> Result<(), IndexError> {
+        match through {
+            Some(height) => {
+                let mut value = [0_u8; IRONWOOD_PAYLOADS_THROUGH_BYTES];
+                value[..4].copy_from_slice(&height.to_be_bytes());
+                let payload_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES)
+                    .expect("IRONWOOD_OPAQUE_PAYLOAD_BYTES fits in u16");
+                value[4..].copy_from_slice(&payload_len.to_be_bytes());
+                self.0.put(txn, IRONWOOD_PAYLOADS_THROUGH, value.as_slice())?;
+            }
+            None => drop(self.0.delete(txn, IRONWOOD_PAYLOADS_THROUGH)?),
+        }
+        Ok(())
     }
 
     /// Stores the identity of a new index, and rejects an index made for another chain or with
@@ -389,5 +436,30 @@ mod tests {
         assert!(matches!(metadata.get_identity(&txn), Err(IndexError::Identity)));
         metadata.0.put(&mut txn, IDENTITY, &stored[..20]).unwrap();
         assert!(matches!(metadata.get_identity(&txn), Err(IndexError::Identity)));
+    }
+
+    #[test]
+    fn ironwood_payloads_through_round_trips_and_checks_payload_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open_index(dir.path());
+        let metadata = index.tables.metadata;
+        let mut txn = index.env.write_txn().unwrap();
+
+        assert_eq!(metadata.get_ironwood_payloads_through(&txn).unwrap(), None);
+        metadata.put_ironwood_payloads_through(&mut txn, Some(12_345)).unwrap();
+        assert_eq!(metadata.get_ironwood_payloads_through(&txn).unwrap(), Some(12_345));
+
+        let mut other_width = [0_u8; IRONWOOD_PAYLOADS_THROUGH_BYTES];
+        other_width[..4].copy_from_slice(&12_345_u32.to_be_bytes());
+        let wrong_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES ^ 1).unwrap();
+        other_width[4..].copy_from_slice(&wrong_len.to_be_bytes());
+        metadata.0.put(&mut txn, IRONWOOD_PAYLOADS_THROUGH, &other_width).unwrap();
+        assert_eq!(metadata.get_ironwood_payloads_through(&txn).unwrap(), None);
+
+        metadata.0.put(&mut txn, IRONWOOD_PAYLOADS_THROUGH, &12_345_u32.to_be_bytes()).unwrap();
+        assert!(matches!(metadata.get_ironwood_payloads_through(&txn), Err(IndexError::Metadata)));
+
+        metadata.put_ironwood_payloads_through(&mut txn, None).unwrap();
+        assert_eq!(metadata.get_ironwood_payloads_through(&txn).unwrap(), None);
     }
 }

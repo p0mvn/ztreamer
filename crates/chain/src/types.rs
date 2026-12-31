@@ -8,7 +8,13 @@ use zakura_chain::{
     transaction,
 };
 
-use crate::codec::{CompactBlockRecord, TreeSizes};
+use crate::codec::{CodecError, CompactBlockRecord, TreeSizes, ironwood_payloads_encoded_size};
+
+/// Fixed byte length of each opaque payload entry in a v7 `(4, 1)` `IronwoodJoinSplit` bundle.
+///
+/// The protocol requires 1,690 bytes per encrypted output, including padding.
+pub const IRONWOOD_OPAQUE_PAYLOAD_BYTES: usize =
+    orchard::bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN;
 
 /// A 32-byte digest: a commitment, a nullifier or a key.
 pub type Digest = [u8; 32];
@@ -16,6 +22,72 @@ pub type Digest = [u8; 32];
 pub type EphemeralKey = [u8; 32];
 /// The first 52 bytes of a shielded output ciphertext, as the compact format keeps them.
 pub type Ciphertext = [u8; 52];
+
+/// Opaque per-output payloads for one v7 `(4, 1)` `IronwoodJoinSplit` transaction, stored
+/// uncompressed in the `ironwood_payloads` LMDB table.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IronwoodTxPayloads {
+    /// Transaction index within the block (`CompactTx.index`).
+    pub tx_index: u64,
+    /// Number of outputs (and payload entries) in the `(4, 1)` bundle.
+    pub action_count: u32,
+    /// Fixed per-output payload length (`IRONWOOD_OPAQUE_PAYLOAD_BYTES`).
+    pub payload_len: u16,
+    /// Concatenated `action_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES` raw payload bytes.
+    pub raw_bytes: Vec<u8>,
+}
+
+/// Borrowed view of one v7 `(4, 1)` `IronwoodJoinSplit` transaction's opaque payloads, referencing
+/// either an LMDB slice or an in-memory [`IronwoodTxPayloads`] without copying payload bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IronwoodTxPayloadsRef<'a> {
+    /// Transaction index within the block (`CompactTx.index`).
+    pub tx_index: u64,
+    /// Number of outputs (and payload entries) in the `(4, 1)` bundle.
+    pub action_count: u32,
+    /// Fixed per-output payload length (`IRONWOOD_OPAQUE_PAYLOAD_BYTES`).
+    pub payload_len: u16,
+    /// Concatenated `action_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES` raw payload bytes.
+    pub raw_bytes: &'a [u8],
+}
+
+impl IronwoodTxPayloads {
+    /// Borrows this entry without copying its payload bytes.
+    pub fn as_ref(&self) -> IronwoodTxPayloadsRef<'_> {
+        IronwoodTxPayloadsRef {
+            tx_index: self.tx_index,
+            action_count: self.action_count,
+            payload_len: self.payload_len,
+            raw_bytes: &self.raw_bytes,
+        }
+    }
+
+    /// Expands this compact representation into `action_count` fixed-size per-output vectors,
+    /// validating that `payload_len == IRONWOOD_OPAQUE_PAYLOAD_BYTES` and
+    /// `raw_bytes.len() == action_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES` without silent truncation.
+    pub fn try_to_vec_of_bytes(&self) -> Result<Vec<Vec<u8>>, CodecError> {
+        let len = usize::from(self.payload_len);
+        if len != IRONWOOD_OPAQUE_PAYLOAD_BYTES || self.action_count == 0 {
+            return Err(CodecError::InvalidRecord);
+        }
+        let count = self.action_count as usize;
+        let expected_len = count.checked_mul(len).ok_or(CodecError::Length)?;
+        if self.raw_bytes.len() != expected_len {
+            return Err(CodecError::InvalidRecord);
+        }
+        Ok(self.raw_bytes.chunks_exact(len).map(<[u8]>::to_vec).collect())
+    }
+}
+
+/// All v7 `(4, 1)` `IronwoodJoinSplit` opaque payloads for one block, in strictly increasing
+/// `tx_index` order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IronwoodBlockPayloads {
+    /// Height of the block holding these payloads.
+    pub height: u32,
+    /// Non-empty list of `(4, 1)` transaction payloads in this block.
+    pub entries: Vec<IronwoodTxPayloads>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawIndexBlock {
@@ -141,6 +213,9 @@ pub struct CompactTransaction {
     pub ironwood_spend_nullifiers: Vec<Digest>,
     pub orchard_actions: Vec<CompactShieldedAction>,
     pub ironwood_actions: Vec<CompactShieldedAction>,
+    /// ZIP 248 bundle variant of the transaction's Ironwood bundle (`1` for `(4, 1)`
+    /// `IronwoodJoinSplit` opaque-payload bundles, `0` otherwise).
+    pub ironwood_bundle_variant: u32,
 }
 
 /// Converts a ZIP 248 v7 fee bundle delta (bundle type 5) into `CompactTx.fee`.
@@ -182,6 +257,12 @@ pub struct ParsedCompactBlock {
     pub sapling_additions: u32,
     pub orchard_additions: u32,
     pub ironwood_additions: u32,
+    /// Per-transaction opaque payloads for v7 `(4, 1)` `IronwoodJoinSplit` transactions in this
+    /// block. Empty for pre-NU9 blocks and variant-0 Ironwood bundles.
+    pub ironwood_payloads: Vec<IronwoodTxPayloads>,
+    /// `true` iff this block was parsed by a source that extracts all `(4, 1)` Ironwood opaque
+    /// payloads.
+    pub ironwood_payloads_complete: bool,
 }
 
 impl ParsedCompactBlock {
@@ -192,6 +273,14 @@ impl ParsedCompactBlock {
             orchard: self.orchard_additions,
             ironwood: self.ironwood_additions,
         }
+    }
+
+    /// Conservative encoded byte bound for ingest and read-ahead accounting: the compact record
+    /// upper bound plus the encoded `ironwood_payloads` sidecar byte length.
+    pub fn ingest_size_bound(&self) -> Result<usize, CodecError> {
+        CompactBlockRecord::encoded_size_bound(&self.transactions)?
+            .checked_add(ironwood_payloads_encoded_size(&self.ironwood_payloads)?)
+            .ok_or(CodecError::Length)
     }
 
     /// The record that the index stores for this block, after the tree sizes `before` the block.
@@ -231,5 +320,33 @@ mod tests {
         let before = TreeSizes { sapling: u32::MAX, ..TreeSizes::default() };
 
         assert!(parsed(record).into_record(before).is_none());
+    }
+
+    #[test]
+    fn ingest_size_bound_includes_ironwood_payload_sidecars() {
+        let record = mixed_records(10).swap_remove(9);
+        let mut block = parsed(record.clone());
+        let compact_bound = CompactBlockRecord::encoded_size_bound(&record.transactions).unwrap();
+        assert_eq!(block.ingest_size_bound().unwrap(), compact_bound);
+
+        let payload_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES).unwrap();
+        let entry = IronwoodTxPayloads {
+            tx_index: 1,
+            action_count: 2,
+            payload_len,
+            raw_bytes: vec![0xab; 2 * IRONWOOD_OPAQUE_PAYLOAD_BYTES],
+        };
+        let encoded_len =
+            crate::codec::encode_ironwood_payloads(std::slice::from_ref(&entry)).unwrap().len();
+        block.ironwood_payloads.push(entry);
+        assert_eq!(block.ingest_size_bound().unwrap(), compact_bound + encoded_len);
+
+        block.ironwood_payloads = vec![IronwoodTxPayloads {
+            tx_index: 1,
+            action_count: 1,
+            payload_len,
+            raw_bytes: vec![0; crate::codec::MAX_RECORD_BYTES],
+        }];
+        assert_eq!(block.ingest_size_bound(), Err(CodecError::Length));
     }
 }

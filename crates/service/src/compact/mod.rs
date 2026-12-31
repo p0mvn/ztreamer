@@ -13,7 +13,10 @@ use zakura_chain::{
 
 use ztreamer_backend::StateBackend;
 
-use ztreamer_chain::codec::{RecordHeader, StoredBlock};
+use ztreamer_chain::{
+    codec::{RecordHeader, StoredBlock},
+    types::IRONWOOD_OPAQUE_PAYLOAD_BYTES,
+};
 use ztreamer_index::index::Index;
 use ztreamer_protocol::{RpcStream, proto};
 use ztreamer_sync::head::ServingSnapshot;
@@ -21,13 +24,16 @@ use ztreamer_sync::head::ServingSnapshot;
 mod address;
 mod blocks;
 mod cache;
+mod idle;
 mod mempool;
 mod recovery;
 mod tree;
 pub(crate) mod work_limit;
 
 pub use address::{DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT, MAX_UTXO_RESPONSE_BYTES};
+pub use blocks::DEFAULT_RANGE_STREAM_IDLE_TIMEOUT;
 pub use cache::{CacheConfig, DEFAULT_TREE_STATE_CACHE_ENTRIES, DEFAULT_TX_CACHE_BYTES};
+pub use mempool::{DEFAULT_MEMPOOL_TX_STREAM_IDLE_TIMEOUT, DEFAULT_MEMPOOL_TX_STREAM_MAX_DURATION};
 pub use work_limit::{
     DEFAULT_MAX_CONCURRENT_ADDRESS, DEFAULT_MAX_CONCURRENT_ADDRESS_HISTORY,
     DEFAULT_MAX_CONCURRENT_MEMPOOL, DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS,
@@ -71,9 +77,13 @@ pub struct CompactService {
     subtree_roots: Arc<SubtreeRootCache>,
     mempool: Arc<MempoolCache>,
     address_stream_idle_timeout: Duration,
+    range_stream_idle_timeout: Duration,
+    mempool_tx_stream_idle_timeout: Duration,
+    mempool_tx_stream_max_duration: Duration,
     utxo_max_response_bytes: usize,
     ping_enabled: bool,
     pq_compact_support: bool,
+    ironwood_payload_support: bool,
 }
 
 impl std::fmt::Debug for CompactService {
@@ -82,6 +92,7 @@ impl std::fmt::Debug for CompactService {
             .field("chain_name", &self.chain_name)
             .field("ping_enabled", &self.ping_enabled)
             .field("pq_compact_support", &self.pq_compact_support)
+            .field("ironwood_payload_support", &self.ironwood_payload_support)
             .finish_non_exhaustive()
     }
 }
@@ -119,9 +130,13 @@ impl CompactService {
             subtree_roots: Arc::default(),
             mempool,
             address_stream_idle_timeout: DEFAULT_ADDRESS_STREAM_IDLE_TIMEOUT,
+            range_stream_idle_timeout: DEFAULT_RANGE_STREAM_IDLE_TIMEOUT,
+            mempool_tx_stream_idle_timeout: DEFAULT_MEMPOOL_TX_STREAM_IDLE_TIMEOUT,
+            mempool_tx_stream_max_duration: DEFAULT_MEMPOOL_TX_STREAM_MAX_DURATION,
             utxo_max_response_bytes: MAX_UTXO_RESPONSE_BYTES,
             ping_enabled: false,
             pq_compact_support: false,
+            ironwood_payload_support: false,
         }
     }
 
@@ -129,6 +144,25 @@ impl CompactService {
     /// `GetTaddressTransactions`, and `GetAddressUtxosStream`).
     pub const fn with_address_stream_idle_timeout(mut self, timeout: Duration) -> Self {
         self.address_stream_idle_timeout = timeout;
+        self
+    }
+
+    /// Sets the no-progress idle timeout for `GetBlockRange` and `GetBlockRangeNullifiers`
+    /// streams.
+    pub const fn with_range_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.range_stream_idle_timeout = timeout;
+        self
+    }
+
+    /// Sets the no-progress idle timeout for `GetMempoolTx` response streams.
+    pub const fn with_mempool_tx_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.mempool_tx_stream_idle_timeout = timeout;
+        self
+    }
+
+    /// Sets the maximum total lifetime for `GetMempoolTx` response streams.
+    pub const fn with_mempool_tx_stream_max_duration(mut self, timeout: Duration) -> Self {
+        self.mempool_tx_stream_max_duration = timeout;
         self
     }
 
@@ -159,6 +193,15 @@ impl CompactService {
     /// is set. Off by default.
     pub const fn with_pq_compact_support(mut self, enabled: bool) -> Self {
         self.pq_compact_support = enabled;
+        self
+    }
+
+    /// Serves `CompactTx.ironwoodOpaquePayloads` from the uncompressed `ironwood_payloads` LMDB
+    /// table or volatile head in `GetBlockRange` and `GetMempoolTx`, and sets
+    /// `LightdInfo.ironwoodJoinSplitPayloadSupport` when `enabled` is set and coverage is complete.
+    /// Off by default.
+    pub const fn with_ironwood_payload_support(mut self, enabled: bool) -> Self {
+        self.ironwood_payload_support = enabled;
         self
     }
 
@@ -276,8 +319,35 @@ impl CompactService {
             lightwallet_protocol_version: "v0.7.0".to_owned(),
             pq_transparent_support: self.backend.supports_pq_transparent(),
             pq_compact_support: self.pq_compact_support,
+            pq_shielded_support: true,
+            ironwood_join_split_payload_support: self
+                .effective_ironwood_payload_support(&self.snapshot()),
             ..Default::default()
         }
+    }
+
+    /// Returns `true` only when `ironwood_payload_support` is enabled AND both the durable index
+    /// and any volatile head blocks have verified complete `ironwood_payloads` coverage.
+    ///
+    /// Pure in-memory check over `snapshot` (no LMDB reads or generation races on async workers).
+    pub(crate) fn effective_ironwood_payload_support(&self, snapshot: &ServingSnapshot) -> bool {
+        const _: () = assert!(
+            IRONWOOD_OPAQUE_PAYLOAD_BYTES == 1_690,
+            "lightwallet-protocol#3 requires 1,690-byte Ironwood opaque payloads"
+        );
+        if !self.ironwood_payload_support {
+            return false;
+        }
+        if let Some(tip) = snapshot.durable_tip
+            && !blocks::durable_ironwood_payloads_covered(
+                self.nu9_activation_height(),
+                snapshot.durable_ironwood_payloads_through,
+                tip.height,
+            )
+        {
+            return false;
+        }
+        snapshot.volatile_head.is_empty() || snapshot.volatile_ironwood_payloads_complete
     }
 
     /// The first height on this network that can carry Ironwood actions, or `None` when NU6.3 is
@@ -290,6 +360,12 @@ impl CompactService {
     /// outputs, or `None` when NU8 is not scheduled.
     pub(crate) fn nu8_activation_height(&self) -> Option<u32> {
         NetworkUpgrade::Nu8.activation_height(&self.backend.network()).map(|height| height.0)
+    }
+
+    /// The first height on this network that can carry v7 `(4, 1)` `IronwoodJoinSplit` opaque
+    /// payloads, or `None` when NU9 is not scheduled.
+    pub(crate) fn nu9_activation_height(&self) -> Option<u32> {
+        NetworkUpgrade::Nu9.activation_height(&self.backend.network()).map(|height| height.0)
     }
 
     /// Answers `Ping`. Fails with `UNIMPLEMENTED` unless ping is enabled.

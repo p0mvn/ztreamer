@@ -58,6 +58,7 @@ impl CompactBlockRecord {
                 orchard_commitment_tree_size: self.end_tree_sizes.orchard,
                 ironwood_commitment_tree_size: self.end_tree_sizes.ironwood,
             }),
+            ironwood_opaque_payloads_included: false,
         }
     }
 
@@ -112,6 +113,7 @@ impl CompactBlockRecord {
                             .into_iter()
                             .map(decode_action)
                             .collect::<Result<_, _>>()?,
+                        ironwood_bundle_variant: tx.ironwood_bundle_variant,
                     })
                 })
                 .collect::<Result<_, CodecError>>()?,
@@ -215,6 +217,7 @@ pub(crate) fn transaction(tx: &CompactTransaction) -> proto::CompactTx {
             .collect(),
         actions: tx.orchard_actions.iter().map(action).collect(),
         ironwood_actions: tx.ironwood_actions.iter().map(action).collect(),
+        ironwood_bundle_variant: tx.ironwood_bundle_variant,
         ..Default::default()
     }
 }
@@ -273,6 +276,7 @@ fn transaction_len(tx: &CompactTransaction) -> usize {
         + tx.ironwood_spend_nullifiers.len() * BYTES_32_FIELD_LEN
         + actions_len(&tx.orchard_actions)
         + actions_len(&tx.ironwood_actions)
+        + u32_field_len(tx.ironwood_bundle_variant)
 }
 
 fn actions_len(actions: &[CompactShieldedAction]) -> usize {
@@ -382,6 +386,7 @@ fn encode_transaction(bytes: &mut Vec<u8>, tx: &CompactTransaction, tx_len: usiz
     for nf in &tx.ironwood_spend_nullifiers {
         put_fixed_bytes::<13, _>(bytes, nf);
     }
+    put_u32_field(bytes, 15, tx.ironwood_bundle_variant);
 }
 
 fn encode_chain_metadata(bytes: &mut Vec<u8>, trees: TreeSizes, meta_len: usize) {

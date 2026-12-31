@@ -27,6 +27,8 @@ struct Fixture {
     /// Sets `stop` when the source sends this height.
     stop_at: Option<u32>,
     stop: AtomicBool,
+    /// Attaches valid `(4, 1)` Ironwood opaque payloads to blocks with Ironwood actions.
+    with_ironwood_payloads: bool,
 }
 
 impl Fixture {
@@ -41,6 +43,7 @@ impl Fixture {
             later_sent: (Mutex::new(false), Condvar::new()),
             stop_at: None,
             stop: AtomicBool::new(false),
+            with_ironwood_payloads: false,
         }
     }
 }
@@ -86,11 +89,10 @@ impl FinalizedBlockSource for Fixture {
             if self.omit == Some(height) {
                 continue;
             }
-            let block = prepared(height);
+            let block = prepared_with_payloads(height, self.with_ironwood_payloads);
             stats.blocks += 1;
             stats.transactions += block.transactions.len() as u64;
-            stats.bytes +=
-                CompactBlockRecord::encoded_size_bound(&block.transactions).unwrap() as u64;
+            stats.bytes += block.ingest_size_bound().unwrap() as u64;
             tx.send(block)?;
             if self.stop_at == Some(height) {
                 self.stop.store(true, Ordering::Relaxed);
@@ -109,6 +111,12 @@ impl FinalizedBlockSource for Fixture {
 }
 
 fn prepared(height: u32) -> ParsedCompactBlock {
+    prepared_with_payloads(height, false)
+}
+
+fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCompactBlock {
+    use ztreamer_chain::types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloads};
+
     let count = height % 3; // Empty, light, and heavier blocks; all three pools.
     let action = CompactShieldedAction {
         nullifier: hash(height).0,
@@ -116,6 +124,20 @@ fn prepared(height: u32) -> ParsedCompactBlock {
         ephemeral_key: [4; 32],
         ephemeral_key_shifted: None,
         ciphertext: [5; 52],
+    };
+    let (ironwood_bundle_variant, ironwood_payloads) = if with_ironwood_payloads && count > 0 {
+        let payload_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES).unwrap();
+        (
+            1,
+            vec![IronwoodTxPayloads {
+                tx_index: 1,
+                action_count: count,
+                payload_len,
+                raw_bytes: vec![height as u8; count as usize * IRONWOOD_OPAQUE_PAYLOAD_BYTES],
+            }],
+        )
+    } else {
+        (0, Vec::new())
     };
     let transactions = if count == 0 {
         Vec::new()
@@ -137,6 +159,7 @@ fn prepared(height: u32) -> ParsedCompactBlock {
             ],
             orchard_actions: vec![action; count as usize],
             ironwood_actions: vec![action; count as usize],
+            ironwood_bundle_variant,
         }]
     };
     ParsedCompactBlock {
@@ -148,6 +171,8 @@ fn prepared(height: u32) -> ParsedCompactBlock {
         sapling_additions: count,
         orchard_additions: count,
         ironwood_additions: count,
+        ironwood_payloads,
+        ironwood_payloads_complete: true,
     }
 }
 
@@ -257,7 +282,7 @@ fn sync_until_stable_repeats_until_the_tip_holds_still_or_stops() {
 fn tight(workers: usize) -> PipelineConfig {
     let config = config(workers);
     PipelineConfig {
-        max_pending_bytes: ztreamer_chain::codec::MAX_RECORD_BYTES + 4 * 1024,
+        max_pending_bytes: ztreamer_chain::codec::MAX_INGEST_BLOCK_BYTES + 4 * 1024,
         ..config
     }
 }
@@ -631,4 +656,28 @@ fn segment_and_commit_spans_are_children_of_the_pass() {
         closed_spans_under(&lines, "pipeline.commit", "test.pipeline_pass").collect();
     assert!(!commits.is_empty());
     assert!(commits.iter().all(|span| span["generation"].is_u64()));
+}
+
+#[test]
+fn payload_bearing_blocks_stay_within_ingest_and_read_ahead_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = open(&dir, 32 * MIB);
+    let mut source = Fixture::new(1_107);
+    source.with_ironwood_payloads = true;
+    source.reorder = true;
+    let state = sync_within(&index, &source, tight(4)).unwrap();
+    assert_eq!(state.durable_tip().map(|tip| tip.height), Some(1_106));
+
+    let snapshot = index.snapshot(state.generation()).unwrap();
+    snapshot.verify_continuity().unwrap();
+    assert_eq!(snapshot.ironwood_payloads_through().unwrap(), Some(1_106));
+    for height in 0..source.count {
+        let expected = prepared_with_payloads(height, true).ironwood_payloads;
+        let actual = snapshot.ironwood_payloads(height).unwrap();
+        if expected.is_empty() {
+            assert_eq!(actual, None);
+        } else {
+            assert_eq!(actual, Some(expected));
+        }
+    }
 }

@@ -316,29 +316,32 @@ async fn range_admission_is_shared_and_releases_on_drop() {
                 .expect("dropping a response frees a slot")
                 .unwrap();
             let mut count = 0;
+            // Read one block; an in-flight stream must still hold its permit.
+            admitted.next().await.unwrap().unwrap();
+            count += 1;
+            let mid_flight =
+                open_range_stream(&clone, range_with_pools(0, 0, &pools), nullifiers, mode);
+            tokio::pin!(mid_flight);
+            assert!(
+                std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(mid_flight.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await,
+                "{mode:?}/{label}: in-flight stream must hold its permit"
+            );
             while let Some(block) = admitted.next().await {
                 block.unwrap();
                 count += 1;
             }
             assert_eq!(count, 201, "{mode:?}/{label}");
-            // A drained but undropped stream still holds its permit; dropping it releases the slot.
-            let still_waiting =
-                open_range_stream(&clone, range_with_pools(0, 0, &pools), nullifiers, mode);
-            tokio::pin!(still_waiting);
-            assert!(
-                std::future::poll_fn(|cx| {
-                    std::task::Poll::Ready(
-                        std::future::Future::poll(still_waiting.as_mut(), cx).is_pending(),
-                    )
-                })
-                .await,
-                "{mode:?}/{label}: drained stream must hold its permit until dropped"
-            );
-            drop(admitted);
-            let _next_stream = tokio::time::timeout(Duration::from_secs(1), still_waiting)
+            // Once drained to completion, the idle-guarded driver releases its permit immediately.
+            let _next_stream = tokio::time::timeout(Duration::from_secs(1), mid_flight)
                 .await
-                .expect("dropping a drained response frees a slot")
+                .expect("draining a response frees a slot immediately")
                 .unwrap();
+            drop(admitted);
             drop(streams);
         }
     }
@@ -697,6 +700,7 @@ async fn projected_encoded_range_streams_dense_to_sparse_and_single_block_tail()
         sapling_outputs: Vec::new(),
         orchard_actions: vec![action; 60],
         ironwood_actions: Vec::new(),
+        ironwood_bundle_variant: 0,
     }];
     let records: Vec<CompactBlockRecord> = (0..=192)
         .map(|height| {
@@ -1570,6 +1574,7 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                     }],
                     orchard_actions: vec![make_action(height as u8 + 10)],
                     ironwood_actions: Vec::new(),
+                    ironwood_bundle_variant: 0,
                 }],
                 _ => vec![
                     CompactTransaction {
@@ -1582,6 +1587,7 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                         sapling_outputs: Vec::new(),
                         orchard_actions: vec![make_action(height as u8 + 20)],
                         ironwood_actions: vec![make_action(height as u8 + 30)],
+                        ironwood_bundle_variant: 0,
                     },
                     CompactTransaction {
                         index: 2,
@@ -1593,6 +1599,7 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                         sapling_outputs: Vec::new(),
                         orchard_actions: Vec::new(),
                         ironwood_actions: vec![make_action(height as u8 + 40)],
+                        ironwood_bundle_variant: 0,
                     },
                 ],
             };
@@ -1718,6 +1725,7 @@ async fn encoded_range_frames_bounds_per_poll_buffering_on_dense_blocks() {
             .collect(),
         orchard_actions: Vec::new(),
         ironwood_actions: Vec::new(),
+        ironwood_bundle_variant: 0,
     };
     let records: Vec<_> =
         (0..10).map(|h| ztreamer_chain::test_utils::record(h, vec![dense_tx(h)])).collect();
@@ -1793,4 +1801,392 @@ async fn encoded_range_frames_bounds_per_poll_buffering_on_dense_blocks() {
     let third = frames.next().await.unwrap().unwrap_err();
     assert_eq!(third.code(), tonic::Code::Unavailable);
     assert!(third.message().contains("reorganized"), "{}", third.message());
+}
+
+#[tokio::test]
+async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
+    use ztreamer_chain::{
+        test_utils::parsed,
+        types::{
+            CompactShieldedAction, CompactTransaction, IronwoodBlockPayloads, IronwoodTxPayloads,
+        },
+    };
+
+    let ctx =
+        EphemeralService::with_backend(&[], None, crate::test_utils::NodeBlocks::synthetic(10))
+            .await;
+    let disabled = ctx.service.clone();
+    let enabled = ctx.service.clone().with_ironwood_payload_support(true);
+    assert!(!disabled.lightd_info().ironwood_join_split_payload_support);
+    assert!(enabled.lightd_info().ironwood_join_split_payload_support);
+
+    let action = |seed: u8| CompactShieldedAction {
+        nullifier: [seed; 32],
+        commitment: [seed + 1; 32],
+        ephemeral_key: [seed + 2; 32],
+        ephemeral_key_shifted: None,
+        ciphertext: [seed + 3; 52],
+    };
+    let iw_tx = |seed: u8| CompactTransaction {
+        index: 1,
+        txid: zakura_chain::transaction::Hash([seed; 32]),
+        fee: 0,
+        orchard_spend_nullifiers: Vec::new(),
+        ironwood_spend_nullifiers: Vec::new(),
+        sapling_spends: Vec::new(),
+        sapling_outputs: Vec::new(),
+        orchard_actions: Vec::new(),
+        ironwood_actions: vec![action(seed), action(seed + 10)],
+        ironwood_bundle_variant: 1,
+    };
+
+    // Populate blocks 0..=2 durably (block 1 carries fixed-width (4, 1) payloads) and block 3
+    // volatile (block 3 also carries fixed-width (4, 1) payloads for 2 actions).
+    let fixed = ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES;
+    let d0 = vec![0x11; fixed];
+    let d1 = vec![0x22; fixed];
+    let mut d_raw = Vec::with_capacity(2 * fixed);
+    d_raw.extend_from_slice(&d0);
+    d_raw.extend_from_slice(&d1);
+    let p_durable = IronwoodTxPayloads {
+        tx_index: 1,
+        action_count: 2,
+        payload_len: fixed as u16,
+        raw_bytes: d_raw,
+    };
+    let v0 = vec![0x33; fixed];
+    let v1 = vec![0x44; fixed];
+    let mut v_raw = Vec::with_capacity(2 * fixed);
+    v_raw.extend_from_slice(&v0);
+    v_raw.extend_from_slice(&v1);
+    let p_volatile = IronwoodTxPayloads {
+        tx_index: 1,
+        action_count: 2,
+        payload_len: fixed as u16,
+        raw_bytes: v_raw,
+    };
+
+    let b0 = parsed(ztreamer_chain::test_utils::record(0, Vec::new()));
+    let mut b1 = parsed(ztreamer_chain::test_utils::record(1, vec![iw_tx(1)]));
+    b1.ironwood_payloads = vec![p_durable.clone()];
+    let b2 = parsed(ztreamer_chain::test_utils::record(2, Vec::new()));
+    let r3 = ztreamer_chain::test_utils::record(3, vec![iw_tx(3)]);
+
+    let mut builder = ztreamer_index::ingest::OrderedBuilder::new(ctx.state, 1_000_000).unwrap();
+    for b in [b0, b1, b2] {
+        builder.push(b).unwrap();
+    }
+    let batch = builder.build_batch(Some(2), None, 1_000_000).unwrap().unwrap();
+    let state = ctx.index.write(batch).unwrap();
+    ctx.follower
+        .publish_head_with_payloads(
+            state,
+            vec![r3],
+            vec![IronwoodBlockPayloads { height: 3, entries: vec![p_volatile.clone()] }],
+        )
+        .unwrap();
+
+    // Disabled server returns UNIMPLEMENTED for GetBlockRange requesting IRONWOOD_OPAQUE_PAYLOADS.
+    let mut req = range(0, 3);
+    req.pool_types =
+        vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32];
+    let err = match disabled.range(req.clone(), false).await {
+        Ok(_) => panic!("expected UNIMPLEMENTED"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+    assert_eq!(
+        disabled.encoded_range_frames(Request::new(req.clone()), false).await.unwrap_err().code(),
+        tonic::Code::Unimplemented
+    );
+    // GetBlockRangeNullifiers ignores IRONWOOD_OPAQUE_PAYLOADS even when disabled.
+    assert!(disabled.range(req.clone(), true).await.is_ok());
+
+    // Unary GetBlock does NOT include ironwoodOpaquePayloads even when enabled,
+    // while reporting the consensus ironwoodBundleVariant = 1 consistently across RPCs.
+    let unary_disabled =
+        disabled.block(proto::BlockId { height: 1, hash: Vec::new() }, false).await.unwrap();
+    assert!(unary_disabled.vtx[0].ironwood_opaque_payloads.is_empty());
+    assert_eq!(unary_disabled.vtx[0].ironwood_bundle_variant, 1);
+    let unary = enabled.block(proto::BlockId { height: 1, hash: Vec::new() }, false).await.unwrap();
+    assert!(unary.vtx[0].ironwood_opaque_payloads.is_empty());
+    assert_eq!(unary.vtx[0].ironwood_bundle_variant, 1);
+
+    // Legacy GetBlockRange (without IRONWOOD_OPAQUE_PAYLOADS) stays on the pre-framed fast path.
+    assert!(matches!(
+        enabled.encoded_range_frames(Request::new(range(0, 3)), false).await.unwrap(),
+        EncodedRangeFrames::Frames(_)
+    ));
+
+    // Enabled GetBlockRange with [IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS] stays on the pre-framed
+    // fast path (zero-decode wire splicing) and serves both durable (height 1) and volatile
+    // (height 3) fixed-width (4, 1) payloads.
+    let framed_blocks =
+        match enabled.encoded_range_frames(Request::new(req.clone()), false).await.unwrap() {
+            EncodedRangeFrames::Frames(response) => {
+                let mut frames = response.into_inner();
+                let mut decoded = Vec::new();
+                while let Some(frame) = frames.next().await {
+                    decoded.extend(decode_frame_blocks(&frame.unwrap()));
+                }
+                decoded
+            }
+            EncodedRangeFrames::Fallback(_) => {
+                panic!(
+                    "payload range without transparent overlay must stay on pre-framed fast path"
+                )
+            }
+        };
+    let mut transparent_plus_payloads = req.clone();
+    transparent_plus_payloads.pool_types.push(proto::PoolType::Transparent as i32);
+    assert!(matches!(
+        enabled.encoded_range_frames(Request::new(transparent_plus_payloads), false).await.unwrap(),
+        EncodedRangeFrames::Fallback(_)
+    ));
+    let mut stream = enabled.range(req, false).await.unwrap();
+    let mut got = Vec::new();
+    while let Some(item) = stream.next().await {
+        got.push(item.unwrap());
+    }
+    assert_eq!(framed_blocks, got);
+    assert_eq!(got.len(), 4);
+    assert!(got.iter().all(|block| block.ironwood_opaque_payloads_included));
+    assert!(got[0].vtx.is_empty());
+    assert_eq!(got[1].vtx[0].ironwood_opaque_payloads, vec![d0.clone(), d1.clone()]);
+    assert_eq!(got[1].vtx[0].ironwood_bundle_variant, 1);
+    assert!(got[2].vtx.is_empty());
+    assert_eq!(got[3].vtx[0].ironwood_opaque_payloads, vec![v0, v1]);
+    assert_eq!(got[3].vtx[0].ironwood_bundle_variant, 1);
+
+    // Unary GetBlock and default GetBlockRange leave ironwood_opaque_payloads_included false.
+    assert!(!unary.ironwood_opaque_payloads_included);
+    let mut default_stream = enabled.range(range(0, 3), false).await.unwrap();
+    while let Some(block) = default_stream.next().await {
+        assert!(!block.unwrap().ironwood_opaque_payloads_included);
+    }
+
+    // Payload-only GetBlockRange retains Variant 1 with empty ironwoodActions and omits Variant 0.
+    let v0_tx = ztreamer_chain::types::CompactTransaction {
+        index: 2,
+        txid: zakura_chain::transaction::Hash([0x55; 32]),
+        fee: 0,
+        orchard_spend_nullifiers: Vec::new(),
+        ironwood_spend_nullifiers: Vec::new(),
+        sapling_spends: Vec::new(),
+        sapling_outputs: Vec::new(),
+        orchard_actions: Vec::new(),
+        ironwood_actions: vec![action(0x55)],
+        ironwood_bundle_variant: 0,
+    };
+    let mut payload_only_ctx = EphemeralService::empty().await;
+    let payload_only_svc = payload_only_ctx.service.clone().with_ironwood_payload_support(true);
+    let b0_po = parsed(ztreamer_chain::test_utils::record(0, Vec::new()));
+    let mut b1_po = parsed(ztreamer_chain::test_utils::record(1, vec![iw_tx(1)]));
+    b1_po.ironwood_payloads = vec![p_durable.clone()];
+    let b2_po = parsed(ztreamer_chain::test_utils::record(2, vec![v0_tx]));
+    let mut po_builder =
+        ztreamer_index::ingest::OrderedBuilder::new(payload_only_ctx.state, 1_000_000).unwrap();
+    for b in [b0_po, b1_po, b2_po] {
+        po_builder.push(b).unwrap();
+    }
+    let po_batch = po_builder.build_batch(Some(2), None, 1_000_000).unwrap().unwrap();
+    payload_only_ctx.state = payload_only_ctx.index.write(po_batch).unwrap();
+    payload_only_ctx
+        .follower
+        .publish_head_with_payloads(payload_only_ctx.state, Vec::new(), Vec::new())
+        .unwrap();
+    let mut po_req = range(0, 2);
+    po_req.pool_types = vec![proto::PoolType::IronwoodOpaquePayloads as i32];
+    let po_blocks: Vec<_> =
+        payload_only_svc.range(po_req, false).await.unwrap().map(Result::unwrap).collect().await;
+    assert_eq!(po_blocks.len(), 3);
+    assert!(po_blocks.iter().all(|block| block.ironwood_opaque_payloads_included));
+    assert!(po_blocks[0].vtx.is_empty());
+    assert_eq!(po_blocks[1].vtx.len(), 1);
+    assert_eq!(po_blocks[1].vtx[0].ironwood_bundle_variant, 1);
+    assert!(po_blocks[1].vtx[0].ironwood_actions.is_empty());
+    assert_eq!(po_blocks[1].vtx[0].ironwood_opaque_payloads, vec![d0, d1]);
+    assert!(po_blocks[2].vtx.is_empty());
+}
+
+#[tokio::test]
+async fn installed_sealed_range_disables_ironwood_payload_support() {
+    use ztreamer_chain::{codec::encode_range, test_utils::record};
+    use ztreamer_index::index::range_meta::{RangeMeta, VerifyState};
+    use ztreamer_snapshot::manifest_entry::ManifestEntry;
+
+    let ctx = EphemeralService::empty().await;
+    let enabled = ctx.service.clone().with_ironwood_payload_support(true);
+    let records: Vec<_> =
+        (0..ztreamer_chain::codec::RANGE_SIZE).map(|height| record(height, Vec::new())).collect();
+    let blob = encode_range(&records).unwrap();
+    let meta = RangeMeta {
+        entry: ManifestEntry::from_records_and_blob(&records, &blob),
+        state: VerifyState::Unverified,
+        verified_by: None,
+        verified_at: None,
+        attested: None,
+        sampled_heights: Vec::new(),
+    };
+    let state = ctx.index.install_sealed_range(0, &blob, &meta).unwrap();
+    ctx.follower.publish_head_with_payloads(state, Vec::new(), Vec::new()).unwrap();
+
+    // Even with the CLI flag enabled, missing durable payload coverage forces capability false.
+    assert!(!enabled.lightd_info().ironwood_join_split_payload_support);
+    let mut req = range(0, 10);
+    req.pool_types =
+        vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32];
+    let err = match enabled.range(req, false).await {
+        Ok(_) => panic!("expected UNIMPLEMENTED"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+}
+
+#[tokio::test]
+async fn missing_variant_1_payload_row_fails_range_stream() {
+    use ztreamer_chain::{
+        test_utils::parsed,
+        types::{CompactShieldedAction, CompactTransaction},
+    };
+
+    let ctx = EphemeralService::empty().await;
+    let enabled = ctx.service.clone().with_ironwood_payload_support(true);
+    let action = CompactShieldedAction {
+        nullifier: [1; 32],
+        commitment: [2; 32],
+        ephemeral_key: [3; 32],
+        ephemeral_key_shifted: None,
+        ciphertext: [4; 52],
+    };
+    let tx = CompactTransaction {
+        index: 1,
+        txid: zakura_chain::transaction::Hash([9; 32]),
+        fee: 0,
+        orchard_spend_nullifiers: Vec::new(),
+        ironwood_spend_nullifiers: Vec::new(),
+        sapling_spends: Vec::new(),
+        sapling_outputs: Vec::new(),
+        orchard_actions: Vec::new(),
+        ironwood_actions: vec![action],
+        ironwood_bundle_variant: 1,
+    };
+    let b0 = parsed(ztreamer_chain::test_utils::record(0, vec![tx]));
+    // Intentionally leave `b0.ironwood_payloads` empty while claiming complete coverage.
+    let mut builder = ztreamer_index::ingest::OrderedBuilder::new(ctx.state, 1_000_000).unwrap();
+    builder.push(b0).unwrap();
+    let batch = builder.build_batch(Some(0), None, 1_000_000).unwrap().unwrap();
+    let state = ctx.index.write(batch).unwrap();
+    ctx.follower.publish_head_with_payloads(state, Vec::new(), Vec::new()).unwrap();
+
+    let mut req = range(0, 0);
+    req.pool_types =
+        vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32];
+    let mut stream = enabled.range(req, false).await.unwrap();
+    let err = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert!(stream.next().await.is_none(), "error must latch the range stream closed");
+}
+
+#[tokio::test]
+async fn stalled_range_stream_releases_permit_on_idle_timeout() {
+    let ctx = EphemeralService::sealed_through(200).await;
+    let service = ctx
+        .service
+        .with_max_concurrent_ranges(NonZeroUsize::new(1))
+        .with_range_stream_idle_timeout(Duration::from_millis(80));
+
+    // Case 1: Client opens a pre-framed range stream and never polls it.
+    let mut never_polled =
+        match service.encoded_range_frames(Request::new(range(0, 200)), false).await.unwrap() {
+            EncodedRangeFrames::Frames(response) => response.into_inner(),
+            EncodedRangeFrames::Fallback(_) => panic!("expected pre-framed stream"),
+        };
+    let mut replacement =
+        tokio::time::timeout(Duration::from_secs(2), service.encoded_range(range(0, 200), false))
+            .await
+            .expect("idle timeout must release range permit when stream is never polled")
+            .unwrap();
+    let err = never_polled.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+
+    // Case 2: Client reads one block and then stalls without reading the rest.
+    let _first = replacement.next().await.unwrap().unwrap();
+    let third =
+        tokio::time::timeout(Duration::from_secs(2), service.encoded_range(range(0, 200), false))
+            .await
+            .expect("idle timeout must release range permit when client stalls mid-stream")
+            .unwrap();
+    let err = replacement.next().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    drop(third);
+}
+
+#[tokio::test]
+async fn payload_range_frames_yield_bounded_frames_instead_of_full_64_block_chunk() {
+    use ztreamer_chain::{
+        test_utils::parsed,
+        types::{
+            CompactShieldedAction, CompactTransaction, IRONWOOD_OPAQUE_PAYLOAD_BYTES,
+            IronwoodTxPayloads,
+        },
+    };
+
+    let ctx = EphemeralService::empty().await;
+    let enabled = ctx.service.clone().with_ironwood_payload_support(true);
+    let action = CompactShieldedAction {
+        nullifier: [1; 32],
+        commitment: [2; 32],
+        ephemeral_key: [3; 32],
+        ephemeral_key_shifted: None,
+        ciphertext: [4; 52],
+    };
+    let mut builder = ztreamer_index::ingest::OrderedBuilder::new(ctx.state, 8 << 20).unwrap();
+    // 16 blocks, each carrying 10 outputs * 1,690 B (~17 KB) = ~272 KB total.
+    for h in 0..16u32 {
+        let tx = CompactTransaction {
+            index: 1,
+            txid: zakura_chain::transaction::Hash([h as u8; 32]),
+            fee: 0,
+            orchard_spend_nullifiers: Vec::new(),
+            ironwood_spend_nullifiers: Vec::new(),
+            sapling_spends: Vec::new(),
+            sapling_outputs: Vec::new(),
+            orchard_actions: Vec::new(),
+            ironwood_actions: vec![action; 10],
+            ironwood_bundle_variant: 1,
+        };
+        let mut block = parsed(ztreamer_chain::test_utils::record(h, vec![tx]));
+        block.ironwood_additions = 10;
+        block.ironwood_payloads = vec![IronwoodTxPayloads {
+            tx_index: 1,
+            action_count: 10,
+            payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
+            raw_bytes: vec![h as u8; 10 * IRONWOOD_OPAQUE_PAYLOAD_BYTES],
+        }];
+        builder.push(block).unwrap();
+    }
+    let batch = builder.build_batch(Some(15), None, 8 << 20).unwrap().unwrap();
+    let state = ctx.index.write(batch).unwrap();
+    ctx.follower.publish_head_with_payloads(state, Vec::new(), Vec::new()).unwrap();
+
+    let mut req = range(0, 15);
+    req.pool_types =
+        vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32];
+    let mut frames = match enabled.encoded_range_frames(Request::new(req), false).await.unwrap() {
+        EncodedRangeFrames::Frames(response) => response.into_inner(),
+        EncodedRangeFrames::Fallback(_) => panic!("expected pre-framed payload stream"),
+    };
+    let mut frame_count = 0usize;
+    let mut max_frame_bytes = 0usize;
+    while let Some(frame) = frames.next().await {
+        let frame = frame.unwrap();
+        frame_count += 1;
+        max_frame_bytes = max_frame_bytes.max(frame.as_bytes().len());
+    }
+    assert!(frame_count >= 8, "expected incremental ~32 KiB frames, got {frame_count}");
+    assert!(
+        max_frame_bytes < 64 * 1024,
+        "frame buffered {max_frame_bytes} bytes instead of yielding at ~32 KiB"
+    );
 }

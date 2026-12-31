@@ -2,7 +2,10 @@
 use crate::{
     epk_shift::shifted_ephemeral_key,
     parser::{COMPACT_CIPHERTEXT_BYTES, MAX_TRANSACTION_BYTES, TransactionParseError},
-    types::{CompactShieldedAction, CompactTransaction},
+    types::{
+        CompactShieldedAction, CompactTransaction, IRONWOOD_OPAQUE_PAYLOAD_BYTES,
+        IronwoodTxPayloads,
+    },
 };
 
 // Common checks the operation, including record dimensions and payload order.
@@ -11,7 +14,7 @@ pub(crate) fn parse(
     bytes: &[u8],
     offset: usize,
     compact: &mut CompactTransaction,
-) -> Result<(), TransactionParseError> {
+) -> Result<Option<IronwoodTxPayloads>, TransactionParseError> {
     use zcash_primitives::transaction::{
         Transaction,
         v7::{Envelope, pq_shielded::Operation},
@@ -28,7 +31,7 @@ pub(crate) fn parse(
     let ironwood = match tx.pq_shielded().ok_or_else(invalid)? {
         Operation::SaplingWithdrawal { withdrawal, .. } => {
             compact.sapling_spends.extend(withdrawal.statement().nullifiers);
-            return Ok(());
+            return Ok(None);
         }
         Operation::KeySwitch { ironwood, orchard } => {
             if let Some(source) = orchard {
@@ -52,6 +55,9 @@ pub(crate) fn parse(
             .ironwood_spend_nullifiers
             .extend(record.nullifiers.iter().skip(record.outputs.len()).map(|nf| nf.to_bytes()));
     }
+    compact.ironwood_bundle_variant = super::PQ_SHIELDED_VARIANT;
+    let output_count = ironwood.outputs().count();
+    let mut raw_bytes = Vec::with_capacity(output_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
     for item in ironwood.outputs() {
         let output = item.output;
         let ephemeral_key = output.ephemeral_key().0;
@@ -64,6 +70,18 @@ pub(crate) fn parse(
                 .try_into()
                 .expect("encrypted note contains compact prefix"),
         });
+        let payload = item.payload.as_bytes();
+        if payload.len() != IRONWOOD_OPAQUE_PAYLOAD_BYTES {
+            return Err(invalid());
+        }
+        raw_bytes.extend_from_slice(payload);
     }
-    Ok(())
+    if compact.ironwood_actions.is_empty() {
+        return Ok(None);
+    }
+    let action_count = u32::try_from(compact.ironwood_actions.len())
+        .map_err(|_| TransactionParseError::LengthLimit { offset })?;
+    let payload_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES)
+        .expect("IRONWOOD_OPAQUE_PAYLOAD_BYTES fits in u16");
+    Ok(Some(IronwoodTxPayloads { tx_index: compact.index, action_count, payload_len, raw_bytes }))
 }

@@ -2,7 +2,7 @@
 //!
 //! # Tables
 //!
-//! The [`Index`] keeps the chain in nine LMDB databases in one environment. All integers are
+//! The [`Index`] keeps the chain in ten LMDB databases in one environment. All integers are
 //! big-endian, so LMDB keeps the height keys in height order.
 //!
 //! ```text
@@ -11,6 +11,7 @@
 //!                 "identity"                chain identity and fixed policy
 //!                 "trees"                   the last height of the tree rows, u32
 //!                 "recovery_format"         format version of the recovery tables
+//!                 "ironwood_payloads_through" height (u32) | payload length (u16), 6 bytes
 //! sealed_ranges   first height, u32         one packed range of RANGE_SIZE records
 //! mutable_blocks  height, u32               one encoded CompactBlockRecord
 //! hash_to_height  block hash, 32 bytes      height, u32
@@ -19,6 +20,7 @@
 //! tree_lows       pool, height, u32         the low frontier of a pool at the end of a block
 //! recovery_checkpoints height, u32          sparse recovery frontier checkpoints
 //! recovery_sections    height, u32          completed recovery section roots
+//! ironwood_payloads    height, u32          uncompressed (4, 1) Ironwood opaque payloads
 //! ```
 //!
 //! `index/tree_tables.rs` gives the keys of the two tree tables, and the
@@ -146,9 +148,9 @@ use heed::{Env, EnvOpenOptions, RwTxn};
 use zakura_chain::block;
 
 use crate::trees::TreeExtension;
-use ztreamer_chain::codec::CompactBlockRecord;
 #[cfg(any(test, feature = "test-utils"))]
 use ztreamer_chain::codec::TreeSizes;
+use ztreamer_chain::{codec::CompactBlockRecord, types::IronwoodBlockPayloads};
 
 mod batch;
 mod checked_range;
@@ -192,7 +194,7 @@ pub const SCHEMA_VERSION: u32 = if ztreamer_chain::epk_shift::ENABLED { 2 } else
 pub const PERSIST_DEPTH: u32 = 10;
 pub const SEAL_DEPTH: u32 = 100;
 
-/// Ztreamer's nine-database LMDB index.
+/// Ztreamer's ten-database LMDB index.
 pub struct Index {
     env: Env,
     tables: Tables,
@@ -509,6 +511,28 @@ impl Index {
         IndexWriter::start(&self.env, self.tables, base_generation)?.replace_mutable_suffix(
             ancestor,
             records,
+            &[],
+            false,
+            seal_through,
+        )
+    }
+
+    /// Atomically replaces every mutable block after `ancestor`, updating `ironwood_payloads`
+    /// atomically in the same transaction.
+    pub fn replace_mutable_suffix_with_payloads(
+        &self,
+        base_generation: u64,
+        ancestor: BlockId,
+        records: Vec<CompactBlockRecord>,
+        ironwood_payloads: &[IronwoodBlockPayloads],
+        ironwood_payloads_complete: bool,
+        seal_through: Option<u32>,
+    ) -> Result<IndexState, IndexError> {
+        IndexWriter::start(&self.env, self.tables, base_generation)?.replace_mutable_suffix(
+            ancestor,
+            records,
+            ironwood_payloads,
+            ironwood_payloads_complete,
             seal_through,
         )
     }
@@ -524,8 +548,57 @@ impl Index {
         IndexWriter::start(&self.env, self.tables, base_generation)?.replace_deep_suffix(
             common_ancestor,
             replacement,
+            &[],
+            false,
             seal_through,
         )
+    }
+
+    /// Atomically rebuilds every physical range touched by a deep reorg, updating
+    /// `ironwood_payloads` atomically in the same transaction.
+    pub fn replace_deep_suffix_with_payloads(
+        &self,
+        base_generation: u64,
+        common_ancestor: BlockId,
+        replacement: Vec<CompactBlockRecord>,
+        ironwood_payloads: &[IronwoodBlockPayloads],
+        ironwood_payloads_complete: bool,
+        seal_through: Option<u32>,
+    ) -> Result<IndexState, IndexError> {
+        IndexWriter::start(&self.env, self.tables, base_generation)?.replace_deep_suffix(
+            common_ancestor,
+            replacement,
+            ironwood_payloads,
+            ironwood_payloads_complete,
+            seal_through,
+        )
+    }
+
+    /// Initializes the `ironwood_payloads_through` watermark to the current durable tip when the
+    /// watermark is absent and every durable block lies strictly below `nu9_activation`.
+    ///
+    /// Pre-NU9 blocks cannot carry v7 `(4, 1)` `IronwoodJoinSplit` bundles by consensus, so an
+    /// imported pre-NU9 snapshot or pre-existing pre-NU9 index can seamlessly advance payload
+    /// coverage as the chain crosses `nu9_activation`. Returns `Ok(true)` if the watermark was
+    /// initialized, or `Ok(false)` when no change was needed or the durable tip is already at or
+    /// above `nu9_activation`.
+    pub fn seed_pre_nu9_ironwood_payloads_coverage(
+        &self,
+        nu9_activation: u32,
+    ) -> Result<bool, IndexError> {
+        let mut txn = self.env.write_txn()?;
+        let state = self.tables.metadata.get_state(&txn)?;
+        let Some(tip) = state.durable_tip else {
+            return Ok(false);
+        };
+        if tip.height >= nu9_activation
+            || self.tables.metadata.get_ironwood_payloads_through(&txn)?.is_some()
+        {
+            return Ok(false);
+        }
+        self.tables.metadata.put_ironwood_payloads_through(&mut txn, Some(tip.height))?;
+        txn.commit()?;
+        Ok(true)
     }
 }
 

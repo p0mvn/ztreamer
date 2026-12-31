@@ -1,27 +1,34 @@
 //! Pre-framed uncompressed range cursor for `GetBlockRange` and `GetBlockRangeNullifiers`.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use tonic::Status;
-use ztreamer_chain::codec::{EncodedBlockRecord, StoredBlock as _};
+use ztreamer_chain::{
+    codec::{EncodedBlockRecord, StoredBlock as _, decode_ironwood_payloads_borrowed},
+    types::IronwoodTxPayloadsRef,
+};
 use ztreamer_index::index::{Index, IndexError};
 use ztreamer_protocol::{EncodedBlockBatcher, EncodedBlockFrame, EncodedBlockFrameStream};
-use ztreamer_sync::head::ServingSnapshot;
+use ztreamer_sync::head::VolatileSlice;
 
-use super::{AdmittedRange, range::RangeCursor};
+use super::{
+    AdmittedRange, RANGE_STREAM_IDLE_TIMEOUT_MESSAGE, durable_ironwood_payloads_covered,
+    range::RangeCursor,
+};
 use crate::{
-    compact::work_limit::WorkPermit,
+    compact::idle::{StreamTimeouts, idle_guarded_stream},
     project::{PoolSelection, WireProjector},
 };
 
 /// Chunked cursor that reads durable and volatile compact blocks, projects them into reusable
-/// scratch buffers, and batches them directly into uncompressed gRPC [`EncodedBlockFrame`] chunks.
+/// scratch buffers (including zero-decode `(4, 1)` Ironwood opaque payload splicing when
+/// selected), and batches them directly into uncompressed gRPC [`EncodedBlockFrame`] chunks.
 pub(crate) struct RangeFrameCursor {
     index: Arc<Index>,
-    snapshot: ServingSnapshot,
-    // Held for the lifetime of the stream (including under transport backpressure) so active
-    // range streams stay bounded by `WorkClass::Ranges`.
-    _permit: WorkPermit,
+    // Retained only when the requested range touches heights above `durable_tip`, so historical
+    // streams never pin volatile head payloads across transport backpressure.
+    volatile: Option<VolatileSlice>,
+    nu9_activation: Option<u32>,
     cursor: RangeCursor,
     pools: PoolSelection,
     nullifiers: bool,
@@ -33,18 +40,25 @@ pub(crate) struct RangeFrameCursor {
 }
 
 impl RangeFrameCursor {
-    /// Opens an [`EncodedBlockFrameStream`] backed by a new cursor over the admitted range.
+    /// Opens an idle-guarded [`EncodedBlockFrameStream`] backed by a new cursor over the admitted
+    /// range.
     pub(crate) fn into_stream(
         index: Arc<Index>,
         admitted: AdmittedRange,
         pools: PoolSelection,
         nullifiers: bool,
+        nu9_activation: Option<u32>,
+        idle_timeout: Duration,
     ) -> EncodedBlockFrameStream {
         let durable_tip = admitted.snapshot.durable_tip.map(|tip| tip.height);
+        let include_payloads = pools.ironwood_opaque_payloads && !nullifiers;
+        let volatile = durable_tip
+            .is_none_or(|tip| admitted.start.max(admitted.end) > tip)
+            .then(|| admitted.snapshot.volatile_slice(include_payloads));
         let cursor = Self {
             index,
-            snapshot: admitted.snapshot,
-            _permit: admitted.permit,
+            volatile,
+            nu9_activation,
             cursor: RangeCursor::new(admitted.start, admitted.end, durable_tip),
             pools,
             nullifiers,
@@ -54,7 +68,19 @@ impl RangeFrameCursor {
             done: false,
             scratch: Vec::new(),
         };
-        Box::pin(tokio_stream::iter(cursor))
+        idle_guarded_stream(
+            tokio_stream::iter(cursor),
+            admitted.permit,
+            StreamTimeouts {
+                idle: idle_timeout,
+                max_duration: None,
+                message: RANGE_STREAM_IDLE_TIMEOUT_MESSAGE,
+            },
+        )
+    }
+
+    const fn include_ironwood_payloads(&self) -> bool {
+        self.pools.ironwood_opaque_payloads && !self.nullifiers
     }
 
     fn push_raw_payload(&mut self, payload: &[u8]) -> Result<(), Status> {
@@ -73,12 +99,37 @@ impl RangeFrameCursor {
         }
     }
 
+    fn push_payload_with_ironwood(
+        &mut self,
+        height: u32,
+        payload: &[u8],
+        ironwood: &[IronwoodTxPayloadsRef<'_>],
+    ) -> Result<(), Status> {
+        self.scratch.clear();
+        self.projector.project_into_with_ironwood_payloads(
+            height,
+            payload,
+            ironwood,
+            &mut self.scratch,
+        )?;
+        self.batcher.push_payload(&self.scratch)
+    }
+
     fn push_durable_chunk(&mut self, height: u32, chunk_end: u32) -> (Option<u32>, Option<Status>) {
         let mut last_height = None;
         let mut chunk_error = None;
         let mut checked_first = false;
+        let include_payloads = self.include_ironwood_payloads();
+        let nu9_activation = self.nu9_activation;
         let index = Arc::clone(&self.index);
         let result = index.latest().and_then(|index_snapshot| {
+            if include_payloads {
+                let required_through = height.max(chunk_end);
+                let through = index_snapshot.ironwood_payloads_through()?;
+                if !durable_ironwood_payloads_covered(nu9_activation, through, required_through) {
+                    return Err(IndexError::Coverage { height: required_through });
+                }
+            }
             index_snapshot.read_encoded_blocks(height, chunk_end, |raw| {
                 if !checked_first {
                     checked_first = true;
@@ -92,7 +143,16 @@ impl RangeFrameCursor {
                     }
                 }
                 self.cursor.record_last(raw.header.hash, raw.header.previous_hash);
-                if let Err(status) = self.push_raw_payload(raw.payload) {
+                let push_result = if include_payloads {
+                    let borrowed = match index_snapshot.ironwood_payloads_raw(raw.header.height)? {
+                        Some(bytes) => decode_ironwood_payloads_borrowed(bytes)?,
+                        None => Vec::new(),
+                    };
+                    self.push_payload_with_ironwood(raw.header.height, raw.payload, &borrowed)
+                } else {
+                    self.push_raw_payload(raw.payload)
+                };
+                if let Err(status) = push_result {
                     chunk_error = Some(status);
                     return Ok(false);
                 }
@@ -116,10 +176,25 @@ impl RangeFrameCursor {
     ) -> (Option<u32>, Option<Status>) {
         let mut last_height = None;
         let mut checked_first = false;
+        let include_payloads = self.include_ironwood_payloads();
+        let Some(volatile) = self.volatile.clone() else {
+            return (
+                last_height,
+                Some(self.cursor.map_read_error(IndexError::Coverage { height }, false)),
+            );
+        };
+        if include_payloads && !volatile.ironwood_payloads_complete() {
+            return (
+                last_height,
+                Some(Status::unavailable(
+                    "volatile head lacks complete ironwood opaque payload coverage",
+                )),
+            );
+        }
         let ascending = self.cursor.ascending();
         for offset in 0..=height.abs_diff(chunk_end) {
             let h = if ascending { height + offset } else { height - offset };
-            let Some(record) = self.snapshot.volatile(h) else {
+            let Some(record) = volatile.block(h) else {
                 return (
                     last_height,
                     Some(self.cursor.map_read_error(IndexError::Coverage { height: h }, false)),
@@ -137,7 +212,18 @@ impl RangeFrameCursor {
             // Reuse `EncodedBlockRecord::from_record` so volatile projection matches
             // `CompactService::encoded_range` byte-for-byte by construction.
             let encoded = EncodedBlockRecord::from_record(record);
-            if let Err(status) = self.push_raw_payload(&encoded.block.to_bytes()) {
+            let push_result = if include_payloads {
+                let borrowed: Vec<IronwoodTxPayloadsRef<'_>> = volatile
+                    .ironwood_payloads(h)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|entry| entry.as_ref())
+                    .collect();
+                self.push_payload_with_ironwood(h, &encoded.block.to_bytes(), &borrowed)
+            } else {
+                self.push_raw_payload(&encoded.block.to_bytes())
+            };
+            if let Err(status) = push_result {
                 return (last_height, Some(status));
             }
             last_height = Some(h);

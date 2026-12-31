@@ -1,5 +1,12 @@
 //! Versioned codecs for individual compact blocks and random-access 1,000-block ranges.
 
+mod ironwood_payloads;
+
+pub use ironwood_payloads::{
+    decode_ironwood_payloads, decode_ironwood_payloads_borrowed, encode_ironwood_payloads,
+    ironwood_payloads_encoded_size,
+};
+
 use std::fmt;
 
 use prost::{Message, bytes::Bytes};
@@ -24,6 +31,9 @@ pub(crate) const BLOCK_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 2 } else { 1
 pub const RANGE_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 2 } else { 1 };
 /// The largest encoded compact block record.
 pub const MAX_RECORD_BYTES: usize = 2_000_000;
+/// Maximum combined ingest budget for one block: the compact record upper bound plus the
+/// `ironwood_payloads` sidecar row upper bound.
+pub const MAX_INGEST_BLOCK_BYTES: usize = 2 * MAX_RECORD_BYTES;
 
 /// A conservative protobuf size of one Orchard or Ironwood action: 160 bytes, plus 34 for the
 /// tag, the length and the 32 bytes of a shifted ephemeral key.
@@ -408,6 +418,7 @@ impl CompactBlockRecord {
                         + 128 * tx.sapling_outputs.len() as u128
                         + ACTION_SIZE_BOUND * tx.orchard_actions.len() as u128
                         + ACTION_SIZE_BOUND * tx.ironwood_actions.len() as u128
+                        + 6
                 })
                 .sum::<u128>();
         usize::try_from(size)
