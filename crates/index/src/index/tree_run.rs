@@ -134,7 +134,7 @@ impl TreeRun {
         let ironwood = transactions.iter().flat_map(|tx| tx.ironwood_outputs());
         self.sapling.leaves.push_block(height, sapling);
         self.orchard.leaves.push_block(height, orchard.map(|action| action.commitment));
-        self.ironwood.leaves.push_block(height, ironwood.map(|action| action.commitment));
+        self.ironwood.leaves.push_block(height, ironwood.map(|(cm, _)| *cm));
         self.sizes = block.end_tree_sizes;
         self.end = Some(BlockId::new(height, block.hash));
         Ok(())

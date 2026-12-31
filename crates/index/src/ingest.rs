@@ -287,7 +287,6 @@ mod tests {
             txid: transaction::Hash([7; 32]),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_join_splits: Vec::new(),
             sapling_spends: Vec::new(),
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [1; 32],
@@ -295,7 +294,7 @@ mod tests {
                 ciphertext: [3; 52],
             }],
             orchard_actions: Vec::new(),
-            ironwood_actions: Vec::new(),
+            ironwood: None,
         });
         first.sapling_additions = 1;
         let mut builder = OrderedBuilder::new(IndexState::default(), 1_000_000).unwrap();
@@ -383,11 +382,10 @@ mod tests {
                 txid: transaction::Hash([height as u8; 32]),
                 fee: 0,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_join_splits: Vec::new(),
                 sapling_spends: vec![[2; 32]],
                 sapling_outputs: Vec::new(),
                 orchard_actions: Vec::new(),
-                ironwood_actions: Vec::new(),
+                ironwood: None,
             });
             builder.push(block).unwrap();
         }
@@ -429,22 +427,22 @@ mod tests {
                 ephemeral_key_shifted: None,
                 ciphertext: [4; 52],
             };
+            let split = ztreamer_chain::types::CompactJoinSplit {
+                outputs: vec![action.into(); 2],
+                nullifiers: vec![action.nullifier; 2],
+            };
             block.transactions.push(CompactTransaction {
                 index: 1,
                 txid: transaction::Hash([height as u8; 32]),
                 fee: 0,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_join_splits: vec![
-                    ztreamer_chain::types::CompactJoinSplit {
-                        outputs: vec![action; 2],
-                        unpaired: vec![]
-                    };
+                ironwood: Some(ztreamer_chain::types::CompactIronwoodBundle::JoinSplits(vec![
+                    split;
                     4
-                ],
+                ])),
                 sapling_spends: vec![],
                 sapling_outputs: vec![],
                 orchard_actions: vec![],
-                ironwood_actions: vec![],
             });
             block.ironwood_additions = action_count;
             let payload_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES).unwrap();

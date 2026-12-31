@@ -11,10 +11,7 @@ use zakura_chain::{
     serialization::{BytesInDisplayOrder as _, ZcashDeserialize as _},
     transaction,
 };
-use ztreamer_chain::{
-    parser::parse_transaction_with_payloads,
-    types::{CompactShieldedAction, CompactTransaction, IronwoodTxPayloads},
-};
+use ztreamer_chain::{parser::parse_transaction_with_payloads, types::IronwoodTxPayloads};
 use ztreamer_protocol::proto;
 
 use self::transparent::{legacy_transparent_io, pq_transparent_io};
@@ -230,43 +227,43 @@ pub(crate) fn project_block(
     pools: PoolSelection,
     nullifiers: bool,
 ) -> proto::CompactBlock {
-    for tx in &mut block.vtx {
-        if !pools.sapling {
-            tx.spends.clear();
-        }
-        if !pools.sapling || nullifiers {
-            tx.outputs.clear();
-        }
-        if !pools.orchard {
-            tx.actions.clear();
-            tx.orchard_spend_nullifiers.clear();
-        }
-        if !pools.ironwood {
-            tx.ironwood_actions.clear();
-        }
-        project_records(tx, pools, nullifiers);
-        if nullifiers {
-            for action in tx.actions.iter_mut().chain(&mut tx.ironwood_actions) {
-                action.cmx.clear();
-                action.ephemeral_key.clear();
-                action.ephemeral_key_shifted.clear();
-                action.ciphertext.clear();
-            }
-        }
-    }
+    block.vtx.retain_mut(|tx| project_transaction(tx, pools, nullifiers));
     if nullifiers {
         block.chain_metadata = Some(proto::ChainMetadata::default());
-    } else {
-        block.vtx.retain(|tx| {
-            !tx.spends.is_empty()
-                || !tx.outputs.is_empty()
-                || !tx.orchard_spend_nullifiers.is_empty()
-                || !tx.ironwood_join_splits.is_empty()
-                || !tx.actions.is_empty()
-                || !tx.ironwood_actions.is_empty()
-        });
     }
     block
+}
+
+fn project_transaction(tx: &mut proto::CompactTx, pools: PoolSelection, nullifiers: bool) -> bool {
+    if !pools.sapling {
+        tx.spends.clear();
+    }
+    if !pools.sapling || nullifiers {
+        tx.outputs.clear();
+    }
+    if !pools.orchard {
+        tx.actions.clear();
+        tx.orchard_spend_nullifiers.clear();
+    }
+    if !pools.ironwood {
+        tx.ironwood_actions.clear();
+    }
+    project_records(tx, pools, nullifiers);
+    if nullifiers {
+        for action in tx.actions.iter_mut().chain(&mut tx.ironwood_actions) {
+            action.cmx.clear();
+            action.ephemeral_key.clear();
+            action.ephemeral_key_shifted.clear();
+            action.ciphertext.clear();
+        }
+    }
+    nullifiers
+        || !tx.spends.is_empty()
+        || !tx.outputs.is_empty()
+        || !tx.orchard_spend_nullifiers.is_empty()
+        || !tx.ironwood_join_splits.is_empty()
+        || !tx.actions.is_empty()
+        || !tx.ironwood_actions.is_empty()
 }
 
 #[cfg(test)]
@@ -300,14 +297,13 @@ pub(crate) fn compact_one_mempool_tx(
         parse_transaction_with_payloads(bytes, txid, 0).map_err(|error| {
             Status::internal(format!("mempool transaction {txid} is unparsable: {error}"))
         })?;
-    let mut compact_tx = convert_transaction(&parsed, pools);
+    let mut tx = parsed.to_proto();
     if pools.ironwood_opaque_payloads
         && let Some(payloads) = ironwood_payloads
     {
-        let tx = compact_tx.get_or_insert_with(|| parsed.to_proto());
-        fill_outputs(tx, &payloads)?;
-        project_records(tx, pools, false);
+        fill_outputs(&mut tx, &payloads)?;
     }
+    let mut compact_tx = project_transaction(&mut tx, pools, false).then_some(tx);
     if pools.needs_transparent() {
         let transaction = transaction::Transaction::zcash_deserialize(bytes)
             .map_err(|error| Status::internal(error.to_string()))?;
@@ -358,85 +354,6 @@ pub(crate) fn excluded_txids(
         }
     }
     excluded
-}
-
-fn convert_transaction(
-    transaction: &CompactTransaction,
-    pools: PoolSelection,
-) -> Option<proto::CompactTx> {
-    let spends = if pools.sapling {
-        transaction
-            .sapling_spends
-            .iter()
-            .map(|nullifier| proto::CompactSaplingSpend { nf: nullifier.to_vec() })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let outputs = if pools.sapling {
-        transaction
-            .sapling_outputs
-            .iter()
-            .map(|output| proto::CompactSaplingOutput {
-                cmu: output.cmu.to_vec(),
-                ephemeral_key: output.ephemeral_key.to_vec(),
-                ciphertext: output.ciphertext.to_vec(),
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let orchard_spend_nullifiers = if pools.orchard {
-        transaction.orchard_spend_nullifiers.iter().map(|nf| nf.to_vec()).collect()
-    } else {
-        Vec::new()
-    };
-    let ironwood_join_splits = if pools.ironwood || pools.ironwood_opaque_payloads {
-        transaction.compact_records()
-    } else {
-        Vec::new()
-    };
-    let actions =
-        if pools.orchard { convert_actions(&transaction.orchard_actions) } else { Vec::new() };
-    let ironwood_actions =
-        if pools.ironwood { convert_actions(&transaction.ironwood_actions) } else { Vec::new() };
-
-    (!spends.is_empty()
-        || !outputs.is_empty()
-        || !orchard_spend_nullifiers.is_empty()
-        || !ironwood_join_splits.is_empty()
-        || !actions.is_empty()
-        || !ironwood_actions.is_empty())
-    .then(|| proto::CompactTx {
-        index: transaction.index,
-        txid: transaction.txid.0.to_vec(),
-        fee: transaction.fee,
-        spends,
-        outputs,
-        actions,
-        orchard_spend_nullifiers,
-        ironwood_join_splits,
-        ironwood_actions,
-        ironwood_bundle_variant: if pools.ironwood || pools.ironwood_opaque_payloads {
-            transaction.ironwood_bundle_variant()
-        } else {
-            0
-        },
-        ..Default::default()
-    })
-}
-
-fn convert_actions(actions: &[CompactShieldedAction]) -> Vec<proto::CompactOrchardAction> {
-    actions
-        .iter()
-        .map(|action| proto::CompactOrchardAction {
-            nullifier: action.nullifier.to_vec(),
-            cmx: action.commitment.to_vec(),
-            ephemeral_key: action.ephemeral_key.to_vec(),
-            ciphertext: action.ciphertext.to_vec(),
-            ephemeral_key_shifted: action.ephemeral_key_shifted.map(Vec::from).unwrap_or_default(),
-        })
-        .collect()
 }
 
 #[cfg(test)]

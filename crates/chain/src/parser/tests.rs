@@ -189,7 +189,7 @@ fn v7_matches_zakura_vectors_and_mixed_block_framing() {
     assert_eq!(parsed.transactions[2].sapling_spends, sapling_expected.sapling_spends);
     assert_eq!(parsed.transactions[2].sapling_outputs, sapling_expected.sapling_outputs);
     assert_eq!(parsed.transactions[2].orchard_actions, orchard_expected.orchard_actions);
-    assert_eq!(parsed.transactions[2].ironwood_actions, orchard_expected.orchard_actions);
+    assert_eq!(parsed.transactions[2].legacy_ironwood_actions(), orchard_expected.orchard_actions);
     assert_eq!(parsed.sapling_additions, sapling_expected.sapling_outputs.len() as u32);
     assert_eq!(parsed.orchard_additions, (v5_expected.orchard_actions.len() * 2) as u32);
     assert_eq!(parsed.ironwood_additions, orchard_expected.orchard_actions.len() as u32);
@@ -649,11 +649,12 @@ fn reference(transaction: &Transaction, index: u64) -> CompactTransaction {
         txid: transaction.hash(),
         fee,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_join_splits: Vec::new(),
         sapling_spends,
         sapling_outputs,
         orchard_actions: transaction.orchard_actions().map(action).collect(),
-        ironwood_actions: transaction.ironwood_actions().map(action).collect(),
+        ironwood: crate::types::CompactIronwoodBundle::legacy(
+            transaction.ironwood_actions().map(action).collect(),
+        ),
     }
 }
 
@@ -1357,16 +1358,16 @@ fn pq_shielded_tracks_spends_without_inventing_outputs() {
     let [sapling, orchard, ironwood, payment] =
         PQ_SHIELDED.map(|wire| parse_transaction(wire, hash, 0).unwrap());
     assert_eq!(sapling.sapling_spends.len(), 2);
-    assert!(sapling.ironwood_actions.is_empty());
+    assert!(sapling.ironwood.is_none());
     assert_eq!(orchard.orchard_spend_nullifiers.len(), 10);
     assert!(orchard.orchard_actions.is_empty());
     assert!(ironwood.orchard_spend_nullifiers.is_empty());
     for (tx, records) in [(orchard, 2), (ironwood, 1)] {
         assert_eq!(tx.ironwood_outputs().count(), 2 * records);
-        assert_eq!(tx.ironwood_join_splits.len(), records);
+        assert_eq!(tx.ironwood_join_splits().len(), records);
     }
     assert_eq!(payment.ironwood_outputs().count(), 7);
-    assert!(payment.ironwood_join_splits.iter().all(|r| r.unpaired.is_empty()));
+    assert!(payment.ironwood_join_splits().iter().all(|r| r.nullifiers.len() == r.outputs.len()));
 }
 
 // Keep the fixture's JoinSplits intact. Change the fee by the net amount
@@ -1407,7 +1408,7 @@ fn pq_shielded_coins_change_fees_without_changing_compact_notes() {
     for delta in [400, -400] {
         let wire = with_coin(payment, delta);
         let tx = parse_transaction(&wire, hash, 0).unwrap();
-        assert_eq!(tx.ironwood_join_splits, original.ironwood_join_splits);
+        assert_eq!(tx.ironwood, original.ironwood);
         assert_eq!(i64::from(tx.fee), i64::from(original.fee) + delta);
         assert!(parse_transaction(&with_coin(switch, delta), hash, 0).is_err());
     }
@@ -1470,7 +1471,7 @@ fn pq_shielded_extracts_joinsplit_payloads_and_codec_enforces_width() {
 
         // Mutating opaque payloads leaves compact Ironwood actions untouched.
         let original = parse_transaction(wire, hash, 5).unwrap();
-        assert_eq!(compact.ironwood_join_splits, original.ironwood_join_splits);
+        assert_eq!(compact.ironwood, original.ironwood);
     }
 
     for bad_len in [

@@ -263,6 +263,19 @@ fn install(index: &Index, start: u32, state: VerifyState) -> Result<IndexState, 
 }
 
 #[test]
+fn live_append_extends_snapshot_payload_coverage_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index");
+    let index = open_index(&path);
+    install(&index, 0, VerifyState::Verified).unwrap();
+    drop(index);
+    let index = open_index(&path);
+    assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), Some(999));
+    index.write(batch(&index, 1000..=1002, 1100)).unwrap();
+    assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), Some(1002));
+}
+
+#[test]
 fn installs_sealed_ranges_in_order_and_reads_them_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("index");

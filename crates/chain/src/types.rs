@@ -200,12 +200,63 @@ pub struct CompactShieldedAction {
     pub ciphertext: Ciphertext,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompactIronwoodOutput {
+    pub commitment: Digest,
+    pub ephemeral_key: EphemeralKey,
+    pub ciphertext: Ciphertext,
+}
+
+impl From<CompactShieldedAction> for CompactIronwoodOutput {
+    fn from(action: CompactShieldedAction) -> Self {
+        Self {
+            commitment: action.commitment,
+            ephemeral_key: action.ephemeral_key,
+            ciphertext: action.ciphertext,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompactJoinSplit {
-    /// One compact output per paired input, in record order.
-    pub outputs: Vec<CompactShieldedAction>,
-    /// The remaining inputs of a key switch, which create no leaves.
-    pub unpaired: Vec<Digest>,
+    pub nullifiers: Vec<Digest>,
+    pub outputs: Vec<CompactIronwoodOutput>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompactIronwoodBundle {
+    Legacy(Vec<CompactShieldedAction>),
+    JoinSplits(Vec<CompactJoinSplit>),
+}
+
+impl CompactIronwoodBundle {
+    /// Payments can mix 2×2 and 5×5 records. A key switch contains only 10×2 records.
+    pub(crate) fn check(&self) -> Result<(), CodecError> {
+        use zcash_primitives::transaction::v7::ironwood_joinsplit::JoinSplitShape;
+        match self {
+            Self::Legacy(actions) if actions.is_empty() => Err(CodecError::InvalidRecord),
+            Self::Legacy(_) => Ok(()),
+            Self::JoinSplits(records) => {
+                let first = records.first().ok_or(CodecError::InvalidRecord)?;
+                let switch = first.nullifiers.len() > first.outputs.len();
+                for record in records {
+                    let shape = JoinSplitShape::from_dimensions(
+                        record.nullifiers.len(),
+                        record.outputs.len(),
+                    )
+                    .ok_or(CodecError::InvalidRecord)?;
+                    if (shape == JoinSplitShape::KeySwitch10x2) != switch {
+                        return Err(CodecError::InvalidRecord);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn legacy(actions: Vec<CompactShieldedAction>) -> Option<Self> {
+        (!actions.is_empty()).then_some(Self::Legacy(actions))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,9 +268,8 @@ pub struct CompactTransaction {
     pub sapling_outputs: Vec<CompactSaplingOutput>,
     /// Orchard key-switch spends in wire order. These spends create no Orchard commitments.
     pub orchard_spend_nullifiers: Vec<Digest>,
-    pub ironwood_join_splits: Vec<CompactJoinSplit>,
     pub orchard_actions: Vec<CompactShieldedAction>,
-    pub ironwood_actions: Vec<CompactShieldedAction>,
+    pub ironwood: Option<CompactIronwoodBundle>,
 }
 
 /// Converts a ZIP 248 v7 fee bundle delta (bundle type 5) into `CompactTx.fee`.
@@ -238,14 +288,31 @@ pub const fn v7_compact_fee(fee_delta: i64, is_coinbase: bool) -> u32 {
 }
 
 impl CompactTransaction {
-    pub fn ironwood_outputs(&self) -> impl Iterator<Item = &CompactShieldedAction> {
-        self.ironwood_actions
-            .iter()
-            .chain(self.ironwood_join_splits.iter().flat_map(|r| &r.outputs))
+    pub fn legacy_ironwood_actions(&self) -> &[CompactShieldedAction] {
+        match &self.ironwood {
+            Some(CompactIronwoodBundle::Legacy(actions)) => actions,
+            _ => &[],
+        }
+    }
+
+    pub fn ironwood_join_splits(&self) -> &[CompactJoinSplit] {
+        match &self.ironwood {
+            Some(CompactIronwoodBundle::JoinSplits(records)) => records,
+            _ => &[],
+        }
+    }
+
+    /// Commitment and rho for each tree leaf. Output positions restart in each record.
+    pub fn ironwood_outputs(&self) -> impl Iterator<Item = (&Digest, &Digest)> {
+        self.legacy_ironwood_actions().iter().map(|a| (&a.commitment, &a.nullifier)).chain(
+            self.ironwood_join_splits()
+                .iter()
+                .flat_map(|r| r.outputs.iter().map(|o| &o.commitment).zip(&r.nullifiers)),
+        )
     }
 
     pub fn ironwood_bundle_variant(&self) -> u32 {
-        u32::from(!self.ironwood_join_splits.is_empty())
+        u32::from(matches!(self.ironwood, Some(CompactIronwoodBundle::JoinSplits(_))))
     }
 
     /// Whether the transaction has any shielded spends or outputs, including unpaired spends.
@@ -253,9 +320,8 @@ impl CompactTransaction {
         !self.sapling_spends.is_empty()
             || !self.sapling_outputs.is_empty()
             || !self.orchard_spend_nullifiers.is_empty()
-            || !self.ironwood_join_splits.is_empty()
+            || self.ironwood.is_some()
             || !self.orchard_actions.is_empty()
-            || !self.ironwood_actions.is_empty()
     }
 }
 

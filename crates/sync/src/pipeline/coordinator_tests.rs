@@ -147,13 +147,15 @@ fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCo
             txid: transaction::Hash(hash(height).0),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_join_splits: if ironwood_bundle_variant == 1 {
-                vec![ztreamer_chain::types::CompactJoinSplit {
-                    outputs: vec![action; 2],
-                    unpaired: vec![],
-                }]
+            ironwood: if ironwood_bundle_variant == 1 {
+                Some(ztreamer_chain::types::CompactIronwoodBundle::JoinSplits(vec![
+                    ztreamer_chain::types::CompactJoinSplit {
+                        nullifiers: vec![action.nullifier; 2],
+                        outputs: vec![action.into(); 2],
+                    },
+                ]))
             } else {
-                vec![]
+                ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![action; count as usize])
             },
             sapling_spends: vec![hash(height).0],
             sapling_outputs: vec![
@@ -165,11 +167,6 @@ fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCo
                 count as usize
             ],
             orchard_actions: vec![action; count as usize],
-            ironwood_actions: if ironwood_bundle_variant == 1 {
-                vec![]
-            } else {
-                vec![action; count as usize]
-            },
         }]
     };
     ParsedCompactBlock {

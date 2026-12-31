@@ -695,11 +695,10 @@ async fn projected_encoded_range_streams_dense_to_sparse_and_single_block_tail()
         txid: zakura_chain::transaction::Hash([0xaa; 32]),
         fee: 10_000,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_join_splits: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: vec![action; 60],
-        ironwood_actions: Vec::new(),
+        ironwood: None,
     }];
     let records: Vec<CompactBlockRecord> = (0..=192)
         .map(|height| {
@@ -1564,7 +1563,6 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                     txid: transaction::Hash([height as u8; 32]),
                     fee: 1_000,
                     orchard_spend_nullifiers: Vec::new(),
-                    ironwood_join_splits: Vec::new(),
                     sapling_spends: vec![[height as u8; 32]],
                     sapling_outputs: vec![CompactSaplingOutput {
                         cmu: [height as u8; 32],
@@ -1572,7 +1570,7 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                         ciphertext: [height as u8; 52],
                     }],
                     orchard_actions: vec![make_action(height as u8 + 10)],
-                    ironwood_actions: Vec::new(),
+                    ironwood: None,
                 }],
                 _ => vec![
                     CompactTransaction {
@@ -1580,22 +1578,24 @@ async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ir
                         txid: transaction::Hash([height as u8; 32]),
                         fee: 1_000,
                         orchard_spend_nullifiers: Vec::new(),
-                        ironwood_join_splits: Vec::new(),
                         sapling_spends: vec![[height as u8; 32]],
                         sapling_outputs: Vec::new(),
                         orchard_actions: vec![make_action(height as u8 + 20)],
-                        ironwood_actions: vec![make_action(height as u8 + 30)],
+                        ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![
+                            make_action(height as u8 + 30),
+                        ]),
                     },
                     CompactTransaction {
                         index: 2,
                         txid: transaction::Hash([height as u8 + 50; 32]),
                         fee: 2_000,
                         orchard_spend_nullifiers: Vec::new(),
-                        ironwood_join_splits: Vec::new(),
                         sapling_spends: Vec::new(),
                         sapling_outputs: Vec::new(),
                         orchard_actions: Vec::new(),
-                        ironwood_actions: vec![make_action(height as u8 + 40)],
+                        ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![
+                            make_action(height as u8 + 40),
+                        ]),
                     },
                 ],
             };
@@ -1710,7 +1710,6 @@ async fn encoded_range_frames_bounds_per_poll_buffering_on_dense_blocks() {
         txid: zakura_chain::transaction::Hash([height as u8; 32]),
         fee: 10_000,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_join_splits: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: (0..320)
             .map(|i| CompactSaplingOutput {
@@ -1720,7 +1719,7 @@ async fn encoded_range_frames_bounds_per_poll_buffering_on_dense_blocks() {
             })
             .collect(),
         orchard_actions: Vec::new(),
-        ironwood_actions: Vec::new(),
+        ironwood: None,
     };
     let records: Vec<_> =
         (0..10).map(|h| ztreamer_chain::test_utils::record(h, vec![dense_tx(h)])).collect();
@@ -1827,14 +1826,15 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
         txid: zakura_chain::transaction::Hash([seed; 32]),
         fee: 0,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_join_splits: vec![ztreamer_chain::types::CompactJoinSplit {
-            outputs: vec![action(seed), action(seed + 10)],
-            unpaired: vec![],
-        }],
+        ironwood: Some(ztreamer_chain::types::CompactIronwoodBundle::JoinSplits(vec![
+            ztreamer_chain::types::CompactJoinSplit {
+                outputs: vec![action(seed).into(), action(seed + 10).into()],
+                nullifiers: vec![action(seed).nullifier, action(seed + 10).nullifier],
+            },
+        ])),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),
-        ironwood_actions: vec![],
     };
 
     // Populate blocks 0..=2 durably (block 1 carries fixed-width (4, 1) payloads) and block 3
@@ -1974,11 +1974,10 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
         txid: zakura_chain::transaction::Hash([0x55; 32]),
         fee: 0,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_join_splits: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),
-        ironwood_actions: vec![action(0x55)],
+        ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![action(0x55)]),
     };
     let mut payload_only_ctx = EphemeralService::empty().await;
     let payload_only_svc = payload_only_ctx.service.clone().with_ironwood_payload_support(true);
@@ -2012,32 +2011,57 @@ async fn ironwood_opaque_payloads_opt_in_durable_volatile_and_unary_omission() {
 }
 
 #[tokio::test]
-async fn installed_sealed_range_disables_ironwood_payload_support() {
+async fn snapshot_coverage_advances_until_the_first_range_missing_payloads() {
     use ztreamer_chain::{codec::encode_range, test_utils::record};
     use ztreamer_index::index::range_meta::{RangeMeta, VerifyState};
     use ztreamer_snapshot::manifest_entry::ManifestEntry;
 
     let ctx = EphemeralService::empty().await;
     let enabled = ctx.service.clone().with_ironwood_payload_support(true);
-    let records: Vec<_> =
-        (0..ztreamer_chain::codec::RANGE_SIZE).map(|height| record(height, Vec::new())).collect();
-    let blob = encode_range(&records).unwrap();
-    let meta = RangeMeta {
-        entry: ManifestEntry::from_records_and_blob(&records, &blob),
-        state: VerifyState::Unverified,
-        verified_by: None,
-        verified_at: None,
-        attested: None,
-        sampled_heights: Vec::new(),
-    };
-    let state = ctx.index.install_sealed_range(0, &blob, &meta).unwrap();
-    ctx.follower.publish_head_with_payloads(state, Vec::new(), Vec::new()).unwrap();
-
-    // Even with the CLI flag enabled, missing durable payload coverage forces capability false.
-    assert!(!enabled.lightd_info().ironwood_join_split_payload_support);
     let mut req = range(0, 10);
     req.pool_types =
         vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32];
+    let size = ztreamer_chain::codec::RANGE_SIZE;
+    let payment = ztreamer_chain::parser::parse_transaction(
+        include_bytes!("../../../../chain/src/parser/v7/fixtures/mixed-payment.bin"),
+        zakura_chain::transaction::Hash([4; 32]),
+        1,
+    )
+    .unwrap();
+    let mut sizes = ztreamer_chain::codec::TreeSizes::default();
+    for start in [0, size, 2 * size, 3 * size] {
+        // A JoinSplit in the middle of the third range leaves a gap that the fourth cannot repair.
+        let records: Vec<_> = (start..start + size)
+            .map(|h| {
+                let mut block =
+                    record(h, if h == 2 * size + 1 { vec![payment.clone()] } else { vec![] });
+                sizes = sizes.checked_add(block.additions()).unwrap();
+                block.end_tree_sizes = sizes;
+                block
+            })
+            .collect();
+        let blob = encode_range(&records).unwrap();
+        let meta = RangeMeta {
+            entry: ManifestEntry::from_records_and_blob(&records, &blob),
+            state: VerifyState::Unverified,
+            verified_by: None,
+            verified_at: None,
+            attested: None,
+            sampled_heights: Vec::new(),
+        };
+        let state = ctx.index.install_sealed_range(start, &blob, &meta).unwrap();
+        ctx.follower.publish_head_with_payloads(state, Vec::new(), Vec::new()).unwrap();
+        assert_eq!(enabled.lightd_info().ironwood_join_split_payload_support, start < 2 * size);
+        if start == size {
+            let mut stream = enabled.range(req.clone(), false).await.unwrap();
+            for h in 0..=10 {
+                let block = stream.next().await.unwrap().unwrap();
+                assert_eq!(block.height, h);
+                assert!(block.ironwood_opaque_payloads_included);
+            }
+            assert!(stream.next().await.is_none());
+        }
+    }
     let err = match enabled.range(req, false).await {
         Ok(_) => panic!("expected UNIMPLEMENTED"),
         Err(err) => err,
@@ -2066,14 +2090,15 @@ async fn missing_variant_1_payload_row_fails_range_stream() {
         txid: zakura_chain::transaction::Hash([9; 32]),
         fee: 0,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_join_splits: vec![ztreamer_chain::types::CompactJoinSplit {
-            outputs: vec![action; 2],
-            unpaired: vec![],
-        }],
+        ironwood: Some(ztreamer_chain::types::CompactIronwoodBundle::JoinSplits(vec![
+            ztreamer_chain::types::CompactJoinSplit {
+                outputs: vec![action.into(); 2],
+                nullifiers: vec![action.nullifier; 2],
+            },
+        ])),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),
-        ironwood_actions: vec![],
     };
     let b0 = parsed(ztreamer_chain::test_utils::record(0, vec![tx]));
     // Intentionally leave `b0.ironwood_payloads` empty while claiming complete coverage.
@@ -2153,12 +2178,15 @@ async fn payload_range_frames_yield_bounded_frames_instead_of_full_64_block_chun
             txid: zakura_chain::transaction::Hash([h as u8; 32]),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends: Vec::new(),
             sapling_outputs: Vec::new(),
             orchard_actions: Vec::new(),
-            ironwood_actions: vec![action; 10],
-            ironwood_bundle_variant: 1,
+            ironwood: Some(ztreamer_chain::types::CompactIronwoodBundle::JoinSplits(vec![
+                ztreamer_chain::types::CompactJoinSplit {
+                    nullifiers: vec![action.nullifier; 5],
+                    outputs: vec![action.into(); 5],
+                }; 2
+            ])),
         };
         let mut block = parsed(ztreamer_chain::test_utils::record(h, vec![tx]));
         block.ironwood_additions = 10;

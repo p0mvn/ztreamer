@@ -101,8 +101,8 @@ impl RecoveryState {
                     sections.as_deref_mut(),
                 )?;
             }
-            for a in tx.ironwood_outputs() {
-                self.push(2, Leaf::ironwood(&a.commitment, &a.nullifier), sections.as_deref_mut())?;
+            for (cm, rho) in tx.ironwood_outputs() {
+                self.push(2, Leaf::ironwood(cm, rho), sections.as_deref_mut())?;
             }
         }
         let sizes = block.end_tree_sizes;

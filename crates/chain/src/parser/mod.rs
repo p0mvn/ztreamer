@@ -435,11 +435,10 @@ pub fn parse_zakura_block(
                 txid: transaction.hash(),
                 fee,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_join_splits: Vec::new(),
                 sapling_spends,
                 sapling_outputs,
                 orchard_actions,
-                ironwood_actions,
+                ironwood: crate::types::CompactIronwoodBundle::legacy(ironwood_actions),
             },
             None,
         )?;
@@ -520,11 +519,10 @@ fn parse_transaction_from(
         txid,
         fee: 0,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_join_splits: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),
-        ironwood_actions: Vec::new(),
+        ironwood: None,
     };
     let mut ironwood_payloads = None;
 
@@ -568,7 +566,7 @@ fn parse_transaction_from(
             reader.transparent_bundle()?;
             (compact.sapling_spends, compact.sapling_outputs) = reader.sapling_v5()?;
             compact.orchard_actions = reader.actions(false)?;
-            compact.ironwood_actions = reader.actions(true)?;
+            compact.ironwood = crate::types::CompactIronwoodBundle::legacy(reader.actions(true)?);
         }
         (7, true) => {
             reader.version_group(V7_GROUP_ID)?;

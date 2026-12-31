@@ -66,11 +66,10 @@ impl BenchRange {
                     txid: zakura_chain::transaction::Hash(hash(height).0),
                     fee: 0,
                     orchard_spend_nullifiers: Vec::new(),
-                    ironwood_join_splits: Vec::new(),
                     sapling_spends: Vec::new(),
                     sapling_outputs,
                     orchard_actions: Vec::new(),
-                    ironwood_actions: Vec::new(),
+                    ironwood: None,
                 };
                 let mut record = record(height, vec![transaction]);
                 record.end_tree_sizes =

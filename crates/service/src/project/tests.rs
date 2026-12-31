@@ -234,14 +234,14 @@ fn project_encoded_block_into_reuses_scratch_and_matches_decoded_projection() {
     let mut sapling_spend_only = every_pool_record();
     sapling_spend_only.transactions[0].sapling_outputs.clear();
     sapling_spend_only.transactions[0].orchard_actions.clear();
-    sapling_spend_only.transactions[0].ironwood_actions.clear();
+    sapling_spend_only.transactions[0].ironwood = None;
     sapling_spend_only.end_tree_sizes = TreeSizes::default();
     records.push(sapling_spend_only);
 
     let mut orchard_only = every_pool_record();
     orchard_only.transactions[0].sapling_spends.clear();
     orchard_only.transactions[0].sapling_outputs.clear();
-    orchard_only.transactions[0].ironwood_actions.clear();
+    orchard_only.transactions[0].ironwood = None;
     records.push(orchard_only);
 
     let mut empty_zero_trees = every_pool_record();
@@ -303,7 +303,7 @@ fn encoded_projection_passthrough_fast_path_preserves_wire_semantics() {
     let mut orchard_block = every_pool_record();
     orchard_block.transactions[0].sapling_spends.clear();
     orchard_block.transactions[0].sapling_outputs.clear();
-    orchard_block.transactions[0].ironwood_actions.clear();
+    orchard_block.transactions[0].ironwood = None;
     let orchard_raw = orchard_block.to_proto().encode_to_vec();
     out.clear();
     assert!(WireProjector::new(orchard, false).project_fields(&orchard_raw, &mut out).unwrap());
@@ -320,7 +320,7 @@ fn encoded_projection_passthrough_fast_path_preserves_wire_semantics() {
     let mut spend_only = every_pool_record();
     spend_only.transactions[0].sapling_outputs.clear();
     spend_only.transactions[0].orchard_actions.clear();
-    spend_only.transactions[0].ironwood_actions.clear();
+    spend_only.transactions[0].ironwood = None;
     spend_only.end_tree_sizes = TreeSizes::default();
     let spend_raw = spend_only.to_proto().encode_to_vec();
     out.clear();
@@ -1076,10 +1076,12 @@ fn key_switch_record() -> CompactBlockRecord {
     tx.sapling_outputs.clear();
     tx.orchard_actions.clear();
     tx.orchard_spend_nullifiers = vec![[3; 32], [4; 32]];
-    let mut outputs = std::mem::take(&mut tx.ironwood_actions);
-    outputs.push(outputs[0]);
-    tx.ironwood_join_splits =
-        vec![ztreamer_chain::types::CompactJoinSplit { outputs, unpaired: vec![[7; 32]; 8] }];
+    let a = tx.legacy_ironwood_actions()[0];
+    let mut nullifiers = vec![a.nullifier; 2];
+    nullifiers.extend([[7; 32]; 8]);
+    tx.ironwood = Some(ztreamer_chain::types::CompactIronwoodBundle::JoinSplits(vec![
+        ztreamer_chain::types::CompactJoinSplit { outputs: vec![a.into(); 2], nullifiers },
+    ]));
     record
 }
 
@@ -1098,7 +1100,9 @@ fn key_switch_spends_are_visible_only_in_the_requested_pool() {
         let tx = &block.vtx[0];
         assert_eq!(tx.orchard_spend_nullifiers, [vec![3; 32], vec![4; 32]]);
         assert!(tx.actions.is_empty() && tx.ironwood_actions.is_empty());
-        assert_eq!(convert_transaction(&record.transactions[0], orchard).as_ref(), Some(tx));
+        let mut projected = record.transactions[0].to_proto();
+        assert!(project_transaction(&mut projected, orchard, false));
+        assert_eq!(&projected, tx);
         let destination = project_block(record.to_proto(), ironwood, nullifiers);
         assert!(destination.vtx[0].orchard_spend_nullifiers.is_empty());
         let r = &destination.vtx[0].ironwood_join_splits[0];
@@ -1168,19 +1172,21 @@ fn wire_payload_splice_matches_prost_bytes_and_rejects_malformed_rows_with_rollb
 
     let mut record = every_pool_record();
     record.transactions[0].index = 1;
-    record.transactions[0].ironwood_actions = vec![action(12), action(13)];
-    record.transactions[0].ironwood_bundle_variant = 1;
+    use ztreamer_chain::types::{CompactIronwoodBundle, CompactJoinSplit};
+    record.transactions[0].ironwood =
+        Some(CompactIronwoodBundle::JoinSplits(vec![CompactJoinSplit {
+            nullifiers: vec![action(12).nullifier, action(13).nullifier],
+            outputs: vec![action(12).into(), action(13).into()],
+        }]));
     let v0_tx = CompactTransaction {
         index: 3,
         txid: transaction::Hash([0x33; 32]),
         fee: 1_000,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_spend_nullifiers: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),
-        ironwood_actions: vec![action(14)],
-        ironwood_bundle_variant: 0,
+        ironwood: CompactIronwoodBundle::legacy(vec![action(14)]),
     };
     record.transactions.push(v0_tx);
 
@@ -1198,14 +1204,16 @@ fn wire_payload_splice_matches_prost_bytes_and_rejects_malformed_rows_with_rollb
     };
 
     // Byte-for-byte Prost parity for both `[IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS]` and
-    // `[IRONWOOD_OPAQUE_PAYLOADS]`-only selections (field 14 emitted before field 15).
+    // `[IRONWOOD_OPAQUE_PAYLOADS]`-only selections.
     for pool_types in [
         vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32],
         vec![proto::PoolType::IronwoodOpaquePayloads as i32],
     ] {
         let pools = PoolSelection::from_range_request(&pool_types, false, false, true).unwrap();
         let mut expected_block = record.to_proto();
-        expected_block.vtx[0].ironwood_opaque_payloads = vec![p0.clone(), p1.clone()];
+        let outputs = &mut expected_block.vtx[0].ironwood_join_splits[0].outputs;
+        outputs[0].opaque_payload = p0.clone();
+        outputs[1].opaque_payload = p1.clone();
         let mut expected_block = project_block(expected_block, pools, false);
         expected_block.ironwood_opaque_payloads_included = true;
 
@@ -1285,7 +1293,6 @@ fn every_pool_record() -> CompactBlockRecord {
             txid: transaction::Hash([6; 32]),
             fee: 20_000,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_join_splits: Vec::new(),
             sapling_spends: vec![[7; 32]],
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [8; 32],
@@ -1293,7 +1300,7 @@ fn every_pool_record() -> CompactBlockRecord {
                 ciphertext: [10; 52],
             }],
             orchard_actions: vec![action(11)],
-            ironwood_actions: vec![action(12)],
+            ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![action(12)]),
         }],
         end_tree_sizes: TreeSizes { sapling: 13, orchard: 14, ironwood: 15 },
     }

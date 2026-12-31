@@ -354,6 +354,7 @@ impl<'txn> SealedRange<'txn> {
         mut visit: impl FnMut(&CompactBlockRecord) -> Result<(), E>,
     ) -> Result<RangeChain, RangeCheckError<E>> {
         let mut ids = Vec::with_capacity(RANGE_SIZE as usize);
+        let mut needs_payloads = false;
         let (mut below, mut first, mut last) = (parent, None, None);
         for height in self.start()..=self.end() {
             let record: CompactBlockRecord = self
@@ -361,6 +362,8 @@ impl<'txn> SealedRange<'txn> {
                 .and_then(|record: CompactBlockRecord| record.check().map(|()| record))
                 .map_err(|source| RangeCheckError::Record { height, source })?;
             visit(&record).map_err(RangeCheckError::Visit)?;
+            needs_payloads |=
+                record.transactions.iter().any(|tx| !tx.ironwood_join_splits().is_empty());
             if record.height != height
                 || below.is_some_and(|(previous_hash, previous_sizes)| {
                     record.previous_hash != previous_hash
@@ -378,7 +381,7 @@ impl<'txn> SealedRange<'txn> {
             last = Some(record);
         }
         let (first, last) = first.zip(last).expect("a range holds RANGE_SIZE records");
-        Ok(RangeChain { ids, first, last })
+        Ok(RangeChain { ids, first, last, needs_payloads })
     }
 }
 
@@ -394,6 +397,8 @@ pub(crate) struct FirstLink {
 /// The result of [`SealedRange::check_chain_with`]: the id of each block in height order, the
 /// link of the first record, and the last record.
 pub(crate) struct RangeChain {
+    /// A sealed blob carries compact outputs only. A JoinSplit needs a separate payload row.
+    pub(crate) needs_payloads: bool,
     pub(crate) ids: Vec<BlockId>,
     pub(crate) first: FirstLink,
     pub(crate) last: CompactBlockRecord,

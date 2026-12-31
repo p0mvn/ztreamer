@@ -117,12 +117,7 @@ impl<'env> IndexWriter<'env> {
         self.put_mutable_blocks(blocks)?;
         self.put_ironwood_payloads(&ironwood_payloads)?;
         if ironwood_payloads_complete {
-            let old_through = self.tables.metadata.get_ironwood_payloads_through(&self.txn)?;
-            if old_tip.is_none() || old_through == old_tip.map(|tip| tip.height) {
-                self.tables
-                    .metadata
-                    .put_ironwood_payloads_through(&mut self.txn, Some(last_height))?;
-            }
+            self.extend_payload_coverage(expected_height, last_height)?;
         }
         self.commit()
     }
@@ -269,8 +264,23 @@ impl<'env> IndexWriter<'env> {
 
         self.put_new_hashes(&chain.ids)?;
         self.put_sealed_range(start, blob, meta)?;
+        // The range check examined every transaction. No payload rows are needed
+        // for a range without JoinSplits, even when it came from a snapshot.
+        if !chain.needs_payloads {
+            self.extend_payload_coverage(start, last.height)?;
+        }
         self.set_tip(BlockId::new(last.height, last.hash), last.end_tree_sizes);
         self.commit()
+    }
+
+    /// Never bridge a gap left by a range with missing sidecar data.
+    fn extend_payload_coverage(&mut self, start: u32, end: u32) -> Result<(), IndexError> {
+        if start == 0
+            || self.tables.metadata.get_ironwood_payloads_through(&self.txn)? == Some(start - 1)
+        {
+            self.tables.metadata.put_ironwood_payloads_through(&mut self.txn, Some(end))?;
+        }
+        Ok(())
     }
 
     /// The state as this transaction has changed it so far.

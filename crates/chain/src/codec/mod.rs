@@ -381,8 +381,13 @@ impl CompactBlockRecord {
     /// Checks the rules that a stored record must obey and that the protobuf decode does not
     /// check: each compact transaction must contain shielded data, as emitted by the parser.
     pub fn check(&self) -> Result<(), CodecError> {
-        if self.transactions.iter().any(|tx| !tx.has_payload()) {
-            return Err(CodecError::InvalidRecord);
+        for tx in &self.transactions {
+            if !tx.has_payload() {
+                return Err(CodecError::InvalidRecord);
+            }
+            if let Some(bundle) = &tx.ironwood {
+                bundle.check()?;
+            }
         }
         Ok(())
     }
@@ -414,9 +419,11 @@ impl CompactBlockRecord {
                 .map(|tx| {
                     64 + 36 * tx.sapling_spends.len() as u128
                         + 34 * tx.orchard_spend_nullifiers.len() as u128
-                        + tx.ironwood_join_splits
+                        + tx.ironwood_join_splits()
                             .iter()
-                            .map(|r| 8 + 34 * r.unpaired.len() as u128)
+                            .map(|r| {
+                                8 + 34 * r.nullifiers.len().saturating_sub(r.outputs.len()) as u128
+                            })
                             .sum::<u128>()
                         + 128 * tx.sapling_outputs.len() as u128
                         + ACTION_SIZE_BOUND * tx.orchard_actions.len() as u128

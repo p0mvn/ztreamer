@@ -27,7 +27,11 @@ fn reference(records: &[CompactBlockRecord]) -> Vec<Frontiers> {
             txs.iter().flat_map(pool).map(|action| action.commitment).collect::<Vec<_>>()
         };
         let sapling = txs.iter().flat_map(|tx| &tx.sapling_outputs).map(|o| o.cmu).collect();
-        (sapling, actions(|tx| &tx.orchard_actions), actions(|tx| &tx.ironwood_actions))
+        (
+            sapling,
+            actions(|tx| &tx.orchard_actions),
+            txs.iter().flat_map(|tx| tx.ironwood_outputs()).map(|(cm, _)| *cm).collect::<Vec<_>>(),
+        )
     };
     let mut sapling = Frontier::<SaplingNode, DEPTH>::empty();
     let (mut orchard, mut ironwood) = (Frontier::empty(), Frontier::empty());
@@ -57,7 +61,9 @@ fn records(count: u32) -> Vec<CompactBlockRecord> {
         .map(|mut block| {
             if block.height > 600 {
                 for tx in &mut block.transactions {
-                    tx.ironwood_actions = tx.orchard_actions.clone();
+                    tx.ironwood = ztreamer_chain::types::CompactIronwoodBundle::legacy(
+                        tx.orchard_actions.clone(),
+                    );
                 }
             }
             sizes = sizes.checked_add(block.additions()).unwrap();
@@ -298,11 +304,10 @@ fn concurrent_three_pool_hash_matches_single_thread_subtrees_and_error_order() {
             txid: transaction::Hash([0x55; 32]),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_join_splits: Vec::new(),
             sapling_spends: Vec::new(),
             sapling_outputs: vec![sapling_out],
             orchard_actions: vec![orchard_act],
-            ironwood_actions: vec![orchard_act],
+            ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![orchard_act]),
         }],
     );
     completing.end_tree_sizes = start_sizes.checked_add(completing.additions()).unwrap();
@@ -403,11 +408,13 @@ fn concurrent_hash_handles_empty_middle_pool_and_ironwood_only() {
                     txid: transaction::Hash([height as u8; 32]),
                     fee: 0,
                     orchard_spend_nullifiers: Vec::new(),
-                    ironwood_join_splits: Vec::new(),
                     sapling_spends: Vec::new(),
                     sapling_outputs: vec![sapling_out; 100],
                     orchard_actions: Vec::new(),
-                    ironwood_actions: vec![orchard_act; 100],
+                    ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![
+                        orchard_act;
+                        100
+                    ]),
                 }],
             );
             sizes = sizes.checked_add(block.additions()).unwrap();
@@ -443,11 +450,13 @@ fn concurrent_hash_handles_empty_middle_pool_and_ironwood_only() {
                     txid: transaction::Hash([0x80 + height as u8; 32]),
                     fee: 0,
                     orchard_spend_nullifiers: Vec::new(),
-                    ironwood_join_splits: Vec::new(),
                     sapling_spends: Vec::new(),
                     sapling_outputs: Vec::new(),
                     orchard_actions: Vec::new(),
-                    ironwood_actions: vec![orchard_act; 100],
+                    ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![
+                        orchard_act;
+                        100
+                    ]),
                 }],
             );
             sizes = sizes.checked_add(block.additions()).unwrap();
@@ -493,11 +502,13 @@ fn tree_frontiers_rejects_noncanonical_and_malformed_rows_per_pool() {
                 txid: transaction::Hash([height as u8; 32]),
                 fee: 0,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_join_splits: Vec::new(),
                 sapling_spends: Vec::new(),
                 sapling_outputs: vec![sapling_out; count],
                 orchard_actions: vec![orchard_act; count],
-                ironwood_actions: vec![orchard_act; count],
+                ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![
+                    orchard_act;
+                    count
+                ]),
             }]
         };
         let mut blk = record(height, txs);

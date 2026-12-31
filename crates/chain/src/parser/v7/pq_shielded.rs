@@ -3,8 +3,8 @@ use crate::{
     parser::{COMPACT_CIPHERTEXT_BYTES, MAX_TRANSACTION_BYTES, TransactionParseError},
     types::CompactJoinSplit,
     types::{
-        CompactShieldedAction, CompactTransaction, IRONWOOD_OPAQUE_PAYLOAD_BYTES,
-        IronwoodTxPayloads,
+        CompactIronwoodBundle, CompactIronwoodOutput, CompactTransaction,
+        IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloads,
     },
 };
 
@@ -50,26 +50,25 @@ pub(crate) fn parse(
     };
     let mut raw_bytes =
         Vec::with_capacity(ironwood.payloads().len() * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
-    for record in ironwood.joinsplits() {
-        let (paired, rest) = record.nullifiers.split_at(record.outputs.len());
-        let outputs = paired
-            .iter()
-            .zip(&record.outputs)
-            .map(|(nf, output)| CompactShieldedAction {
-                nullifier: nf.to_bytes(),
-                commitment: output.cmx().to_bytes(),
-                ephemeral_key: output.ephemeral_key().0,
-                ephemeral_key_shifted: None,
-                ciphertext: output.enc_ciphertext()[..COMPACT_CIPHERTEXT_BYTES]
-                    .try_into()
-                    .expect("compact prefix"),
-            })
-            .collect();
-        compact.ironwood_join_splits.push(CompactJoinSplit {
-            outputs,
-            unpaired: rest.iter().map(|nf| nf.to_bytes()).collect(),
-        });
-    }
+    let records = ironwood
+        .joinsplits()
+        .iter()
+        .map(|record| CompactJoinSplit {
+            nullifiers: record.nullifiers.iter().map(|nf| nf.to_bytes()).collect(),
+            outputs: record
+                .outputs
+                .iter()
+                .map(|output| CompactIronwoodOutput {
+                    commitment: output.cmx().to_bytes(),
+                    ephemeral_key: output.ephemeral_key().0,
+                    ciphertext: output.enc_ciphertext()[..COMPACT_CIPHERTEXT_BYTES]
+                        .try_into()
+                        .expect("compact prefix"),
+                })
+                .collect(),
+        })
+        .collect();
+    compact.ironwood = Some(CompactIronwoodBundle::JoinSplits(records));
     for payload in ironwood.payloads() {
         raw_bytes.extend_from_slice(payload.as_bytes());
     }

@@ -1,6 +1,6 @@
 //! Lossless conversion between index records and the existing compact-block schema.
 
-use crate::types::CompactJoinSplit;
+use crate::types::{CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit};
 use prost::Message;
 use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint};
 use zakura_chain::{block, transaction};
@@ -105,18 +105,25 @@ impl CompactBlockRecord {
                             .into_iter()
                             .map(array)
                             .collect::<Result<_, _>>()?,
-                        ironwood_join_splits: tx
-                            .ironwood_join_splits
-                            .into_iter()
-                            .map(decode_record)
-                            .collect::<Result<_, _>>()?,
+                        ironwood: if tx.ironwood_bundle_variant == 1 {
+                            let bundle = CompactIronwoodBundle::JoinSplits(
+                                tx.ironwood_join_splits
+                                    .into_iter()
+                                    .map(decode_record)
+                                    .collect::<Result<_, _>>()?,
+                            );
+                            bundle.check()?;
+                            Some(bundle)
+                        } else {
+                            CompactIronwoodBundle::legacy(
+                                tx.ironwood_actions
+                                    .into_iter()
+                                    .map(decode_action)
+                                    .collect::<Result<_, _>>()?,
+                            )
+                        },
                         orchard_actions: tx
                             .actions
-                            .into_iter()
-                            .map(decode_action)
-                            .collect::<Result<_, _>>()?,
-                        ironwood_actions: tx
-                            .ironwood_actions
                             .into_iter()
                             .map(decode_action)
                             .collect::<Result<_, _>>()?,
@@ -218,24 +225,22 @@ pub(crate) fn transaction(tx: &CompactTransaction) -> proto::CompactTx {
             .collect(),
         ironwood_join_splits: tx.compact_records(),
         actions: tx.orchard_actions.iter().map(action).collect(),
-        ironwood_actions: tx.ironwood_actions.iter().map(action).collect(),
+        ironwood_actions: tx.legacy_ironwood_actions().iter().map(action).collect(),
         ironwood_bundle_variant: tx.ironwood_bundle_variant(),
         ..Default::default()
     }
 }
 
 impl CompactTransaction {
-    pub fn compact_records(&self) -> Vec<proto::CompactIronwoodJoinSplit> {
-        self.ironwood_join_splits
+    pub fn to_proto(&self) -> proto::CompactTx {
+        transaction(self)
+    }
+
+    fn compact_records(&self) -> Vec<proto::CompactIronwoodJoinSplit> {
+        self.ironwood_join_splits()
             .iter()
             .map(|r| proto::CompactIronwoodJoinSplit {
-                nullifiers: r
-                    .outputs
-                    .iter()
-                    .map(|a| &a.nullifier)
-                    .chain(&r.unpaired)
-                    .map(|nf| nf.to_vec())
-                    .collect(),
+                nullifiers: r.nullifiers.iter().map(|nf| nf.to_vec()).collect(),
                 outputs: r
                     .outputs
                     .iter()
@@ -254,10 +259,7 @@ impl CompactTransaction {
 fn decode_record(
     record: compact_bytes::CompactIronwoodJoinSplit,
 ) -> Result<CompactJoinSplit, CodecError> {
-    use zcash_primitives::transaction::v7::ironwood_joinsplit::JoinSplitShape;
-    JoinSplitShape::from_dimensions(record.nullifiers.len(), record.outputs.len())
-        .ok_or(CodecError::InvalidRecord)?;
-    let mut inputs = record.nullifiers.into_iter();
+    let nullifiers = record.nullifiers.into_iter().map(array).collect::<Result<_, _>>()?;
     let outputs = record
         .outputs
         .into_iter()
@@ -265,16 +267,14 @@ fn decode_record(
             if !o.opaque_payload.is_empty() {
                 return Err(CodecError::InvalidRecord);
             }
-            Ok(CompactShieldedAction {
-                nullifier: array(inputs.next().ok_or(CodecError::InvalidRecord)?)?,
+            Ok(CompactIronwoodOutput {
                 commitment: array(o.cmx)?,
                 ephemeral_key: array(o.ephemeral_key)?,
-                ephemeral_key_shifted: None,
                 ciphertext: array(o.ciphertext)?,
             })
         })
         .collect::<Result<_, CodecError>>()?;
-    Ok(CompactJoinSplit { outputs, unpaired: inputs.map(array).collect::<Result<_, _>>()? })
+    Ok(CompactJoinSplit { outputs, nullifiers })
 }
 
 fn action(action: &CompactShieldedAction) -> proto::CompactOrchardAction {
@@ -322,7 +322,7 @@ const fn chain_metadata_len(trees: TreeSizes) -> usize {
 }
 
 fn transaction_len(tx: &CompactTransaction) -> usize {
-    if !tx.ironwood_join_splits.is_empty() {
+    if !tx.ironwood_join_splits().is_empty() {
         return transaction(tx).encoded_len();
     }
     u64_field_len(tx.index)
@@ -332,7 +332,7 @@ fn transaction_len(tx: &CompactTransaction) -> usize {
         + tx.sapling_outputs.len() * SAPLING_OUTPUT_FIELD_LEN
         + tx.orchard_spend_nullifiers.len() * BYTES_32_FIELD_LEN
         + actions_len(&tx.orchard_actions)
-        + actions_len(&tx.ironwood_actions)
+        + actions_len(tx.legacy_ironwood_actions())
 }
 
 fn actions_len(actions: &[CompactShieldedAction]) -> usize {
@@ -421,7 +421,7 @@ fn encode_action(bytes: &mut Vec<u8>, tag: u32, action: &CompactShieldedAction) 
 fn encode_transaction(bytes: &mut Vec<u8>, tx: &CompactTransaction, tx_len: usize) {
     encode_key(7, WireType::LengthDelimited, bytes);
     encode_varint(tx_len as u64, bytes);
-    if !tx.ironwood_join_splits.is_empty() {
+    if !tx.ironwood_join_splits().is_empty() {
         transaction(tx).encode_raw(bytes);
         return;
     }
@@ -437,7 +437,7 @@ fn encode_transaction(bytes: &mut Vec<u8>, tx: &CompactTransaction, tx_len: usiz
     for action in &tx.orchard_actions {
         encode_action(bytes, 6, action);
     }
-    for action in &tx.ironwood_actions {
+    for action in tx.legacy_ironwood_actions() {
         encode_action(bytes, 9, action);
     }
     for nf in &tx.orchard_spend_nullifiers {
