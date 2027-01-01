@@ -123,7 +123,7 @@ impl CompactService {
             &request.get_ref().pool_types,
             nullifiers,
             self.pq_compact_support,
-            self.effective_ironwood_payload_support(&self.snapshot()),
+            self.pq_shielded_support(),
         )?;
         let (start, end) = range_heights(request.get_ref())?;
         if self.range_needs_full_blocks(pools, start, end) {
@@ -140,7 +140,6 @@ impl CompactService {
             admitted,
             pools,
             nullifiers,
-            self.nu9_activation_height(),
             self.range_stream_idle_timeout,
         );
         Ok(EncodedRangeFrames::Frames(Response::new(stream)))
@@ -156,7 +155,7 @@ impl CompactService {
             &request.pool_types,
             nullifiers,
             self.pq_compact_support,
-            self.effective_ironwood_payload_support(&self.snapshot()),
+            self.pq_shielded_support(),
         )?;
         let (start, end) = range_heights(&request)?;
         if self.range_needs_full_blocks(pools, start, end) {
@@ -200,7 +199,7 @@ impl CompactService {
             &request.pool_types,
             nullifiers,
             self.pq_compact_support,
-            self.effective_ironwood_payload_support(&self.snapshot()),
+            self.pq_shielded_support(),
         )?;
         let (start, end) = range_heights(&request)?;
         if !self.range_needs_full_blocks(pools, start, end) {
@@ -341,7 +340,6 @@ impl CompactService {
             admitted,
             pools,
             nullifiers,
-            self.nu9_activation_height(),
         ))
     }
 
@@ -351,10 +349,10 @@ impl CompactService {
         project: impl Fn(T) -> Result<B, Status> + Send + 'static,
     ) -> Result<(RpcStream<B>, WorkPermit), Status> {
         let AdmittedRange { start, end, snapshot, permit } = self.admit_range(&request).await?;
-        let durable_tip = snapshot.durable_tip.map(|tip| tip.height);
+        let durable_tip = snapshot.durable_tip;
         let volatile = durable_tip
-            .is_none_or(|tip| start.max(end) > tip)
-            .then(|| snapshot.volatile_slice(false));
+            .is_none_or(|tip| start.max(end) > tip.height)
+            .then(|| snapshot.volatile_slice());
         let index = Arc::clone(&self.index);
         let mut cursor = RangeCursor::new(start, end, durable_tip);
         let mut records = Vec::<T>::new().into_iter();
@@ -373,6 +371,7 @@ impl CompactService {
                 let mut chunk = Vec::with_capacity(64);
                 let result = if durable {
                     index.latest().and_then(|index_snapshot| {
+                        cursor.check_durable_anchor(&index_snapshot)?;
                         index_snapshot.read_blocks(height, chunk_end, |record| {
                             chunk.push(record);
                             true
@@ -416,22 +415,6 @@ pub(crate) struct AdmittedRange {
     pub(crate) end: u32,
     pub(crate) snapshot: ServingSnapshot,
     pub(crate) permit: WorkPermit,
-}
-
-/// Returns `true` when durable `(4, 1)` Ironwood opaque payload coverage reaches
-/// `required_through`, either via the verified LMDB watermark or because `required_through` is
-/// strictly below a scheduled NU9 activation height.
-pub(crate) const fn durable_ironwood_payloads_covered(
-    nu9_activation: Option<u32>,
-    through: Option<u32>,
-    required_through: u32,
-) -> bool {
-    if let Some(through) = through
-        && through >= required_through
-    {
-        return true;
-    }
-    matches!(nu9_activation, Some(activation) if required_through < activation)
 }
 
 async fn full_block_for(

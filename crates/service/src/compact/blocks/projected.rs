@@ -5,18 +5,13 @@ use std::{ops::Range, sync::Arc};
 
 use prost::bytes::Bytes;
 use tonic::Status;
-use ztreamer_chain::{
-    codec::{
-        EncodedBlockRecord, RecordHeader, StoredBlock as _, decode_ironwood_payloads_borrowed,
-    },
-    types::IronwoodTxPayloadsRef,
-};
+use ztreamer_chain::codec::{RecordHeader, StoredBlock as _};
 use ztreamer_index::index::{Index, IndexError};
 use ztreamer_protocol::EncodedCompactBlock;
 use ztreamer_sync::head::VolatileSlice;
 
 use super::{
-    AdmittedRange, durable_ironwood_payloads_covered,
+    AdmittedRange,
     range::{
         INITIAL_SLAB_BYTES_PER_BLOCK, RangeCursor, next_slab_bytes_per_block, slab_capacity_hint,
     },
@@ -32,12 +27,11 @@ use crate::{
 /// chunk.
 const ENCODED_RANGE_CHUNK_TARGET_BYTES: usize = 256 * 1024;
 
-/// Cursor that projects durable and volatile compact blocks (including `(4, 1)` Ironwood opaque
-/// payload splicing) into one byte-bounded [`Bytes`] slab per chunk.
+/// Cursor that projects durable and volatile self-contained compact blocks (including `(4, 1)`
+/// Ironwood opaque payload splicing) into one byte-bounded [`Bytes`] slab per chunk.
 pub(crate) struct ProjectedRangeCursor {
     index: Arc<Index>,
     volatile: Option<VolatileSlice>,
-    nu9_activation: Option<u32>,
     include_payloads: bool,
     cursor: RangeCursor,
     projector: WireProjector,
@@ -46,6 +40,8 @@ pub(crate) struct ProjectedRangeCursor {
     slice_index: usize,
     prev_bytes_per_block: usize,
     pending_error: Option<Status>,
+    volatile_compact: Vec<u8>,
+    volatile_payloads: Vec<u8>,
 }
 
 impl ProjectedRangeCursor {
@@ -56,17 +52,15 @@ impl ProjectedRangeCursor {
         admitted: AdmittedRange,
         pools: PoolSelection,
         nullifiers: bool,
-        nu9_activation: Option<u32>,
     ) -> (RpcStream<EncodedCompactBlock>, WorkPermit) {
-        let durable_tip = admitted.snapshot.durable_tip.map(|tip| tip.height);
+        let durable_tip = admitted.snapshot.durable_tip;
         let include_payloads = pools.ironwood_opaque_payloads && !nullifiers;
         let volatile = durable_tip
-            .is_none_or(|tip| admitted.start.max(admitted.end) > tip)
-            .then(|| admitted.snapshot.volatile_slice(include_payloads));
+            .is_none_or(|tip| admitted.start.max(admitted.end) > tip.height)
+            .then(|| admitted.snapshot.volatile_slice());
         let cursor = Self {
             index,
             volatile,
-            nu9_activation,
             include_payloads,
             cursor: RangeCursor::new(admitted.start, admitted.end, durable_tip),
             projector: WireProjector::new(pools, nullifiers),
@@ -75,6 +69,8 @@ impl ProjectedRangeCursor {
             slice_index: 0,
             prev_bytes_per_block: INITIAL_SLAB_BYTES_PER_BLOCK,
             pending_error: None,
+            volatile_compact: Vec::new(),
+            volatile_payloads: Vec::new(),
         };
         (Box::pin(tokio_stream::iter(cursor)), admitted.permit)
     }
@@ -89,29 +85,16 @@ impl ProjectedRangeCursor {
         let mut chunk_last = None;
         let mut status_failure = None;
         let include_payloads = self.include_payloads;
-        let nu9_activation = self.nu9_activation;
         let index = Arc::clone(&self.index);
         let result = index.latest().and_then(|index_snapshot| {
-            if include_payloads {
-                let required_through = height.max(chunk_end);
-                let through = index_snapshot.ironwood_payloads_through()?;
-                if !durable_ironwood_payloads_covered(nu9_activation, through, required_through) {
-                    return Err(IndexError::Coverage { height: required_through });
-                }
-            }
+            self.cursor.check_durable_anchor(&index_snapshot)?;
             index_snapshot.read_encoded_blocks(height, chunk_end, |record| {
                 chunk_first.get_or_insert(record.header);
                 let offset = slab.len();
                 if include_payloads {
-                    let borrowed =
-                        match index_snapshot.ironwood_payloads_raw(record.header.height)? {
-                            Some(bytes) => decode_ironwood_payloads_borrowed(bytes)?,
-                            None => Vec::new(),
-                        };
                     if let Err(status) = self.projector.project_into_with_ironwood_payloads(
-                        record.header.height,
                         record.payload,
-                        &borrowed,
+                        record.ironwood_payloads,
                         slab,
                     ) {
                         status_failure = Some(status);
@@ -144,15 +127,6 @@ impl ProjectedRangeCursor {
                 Some(self.cursor.map_read_error(IndexError::Coverage { height }, false)),
             );
         };
-        if self.include_payloads && !volatile.ironwood_payloads_complete() {
-            return (
-                None,
-                None,
-                Some(Status::unavailable(
-                    "volatile head lacks complete ironwood opaque payload coverage",
-                )),
-            );
-        }
         let mut chunk_first = None;
         let mut chunk_last = None;
         let ascending = self.cursor.ascending();
@@ -167,25 +141,21 @@ impl ProjectedRangeCursor {
             };
             let header = RecordHeader::from_record(record);
             chunk_first.get_or_insert(header);
-            let encoded = EncodedBlockRecord::from_record(record);
+            record.encode_wire_parts(
+                self.include_payloads,
+                &mut self.volatile_compact,
+                &mut self.volatile_payloads,
+            );
             let start_offset = slab.len();
             if self.include_payloads {
-                let borrowed: Vec<IronwoodTxPayloadsRef<'_>> = volatile
-                    .ironwood_payloads(h)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|entry| entry.as_ref())
-                    .collect();
                 if let Err(status) = self.projector.project_into_with_ironwood_payloads(
-                    h,
-                    &encoded.block.to_bytes(),
-                    &borrowed,
+                    &self.volatile_compact,
+                    &self.volatile_payloads,
                     slab,
                 ) {
                     return (chunk_first, chunk_last, Some(status));
                 }
-            } else if let Err(error) = self.projector.project_into(&encoded.block.to_bytes(), slab)
-            {
+            } else if let Err(error) = self.projector.project_into(&self.volatile_compact, slab) {
                 return (
                     chunk_first,
                     chunk_last,

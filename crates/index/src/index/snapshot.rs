@@ -7,7 +7,7 @@ use sapling_crypto::Node as SaplingNode;
 use zakura_chain::block;
 
 use super::{
-    IndexError, IndexState, RANGE_SIZE, RecoveryState, TreeError,
+    BlockId, IndexError, IndexState, RANGE_SIZE, RecoveryState, TreeError,
     range_meta::RangeMeta,
     recovery,
     tables::{SealedRange, Tables, range_start},
@@ -15,10 +15,7 @@ use super::{
     tree_tables::pool_size,
 };
 use crate::trees::{EMPTY_TREE_RPC_BYTES, LowFrontier, RawLowFrontier, TreeNode};
-use ztreamer_chain::{
-    codec::{CompactBlockRecord, EncodedBlockRef, StoredBlock, TreeSizes},
-    types::IronwoodTxPayloads,
-};
+use ztreamer_chain::codec::{CompactBlockRecord, EncodedBlockRef, StoredBlock, TreeSizes};
 use ztreamer_snapshot::{manifest_entry::Frontiers, pool::Pool};
 
 /// The reads of an [`Index`](super::Index) in one LMDB read transaction. All reads of one
@@ -114,24 +111,9 @@ impl<'index> IndexSnapshot<'index> {
         self.tables.read(&self.txn, self.state, height)
     }
 
-    /// Reads the raw uncompressed `(4, 1)` Ironwood opaque payloads row for `height`, if any,
-    /// without copying payload bytes out of LMDB.
-    pub fn ironwood_payloads_raw(&self, height: u32) -> Result<Option<&[u8]>, IndexError> {
-        self.tables.ironwood_payloads.get_raw(&self.txn, height)
-    }
-
-    /// Reads the uncompressed `(4, 1)` Ironwood opaque payloads stored for `height`, if any.
-    pub fn ironwood_payloads(
-        &self,
-        height: u32,
-    ) -> Result<Option<Vec<IronwoodTxPayloads>>, IndexError> {
-        self.tables.ironwood_payloads.get(&self.txn, height)
-    }
-
-    /// The last height through which `ironwood_payloads` coverage is verified complete, or
-    /// `None` if coverage is unset (for example after snapshot import).
-    pub fn ironwood_payloads_through(&self) -> Result<Option<u32>, IndexError> {
-        self.tables.metadata.get_ironwood_payloads_through(&self.txn)
+    /// Returns `true` if `block` is still on the canonical durable chain in this snapshot.
+    pub fn contains_block(&self, block: BlockId) -> Result<bool, IndexError> {
+        Ok(self.tables.hash_to_height.get(&self.txn, &block.hash)? == Some(block.height))
     }
 
     /// Resolves and reads one canonical block hash.
@@ -372,14 +354,12 @@ impl<'index> IndexSnapshot<'index> {
         } = self.tables;
         let state = self.state;
         let trees_through = self.trees_through()?;
-        let payloads_through = self.ironwood_payloads_through()?;
         let last_checkpoint = recovery_checkpoints.last(txn)?.map(|(height, _)| height);
         let last_section = recovery_sections.last(txn)?.map(|(height, _)| height);
         let Some(tip) = state.durable_tip else {
             if self.tables.has_blocks(txn)?
                 || !range_meta.starts(txn)?.is_empty()
                 || trees_through.is_some()
-                || payloads_through.is_some()
                 || !tree_nodes.is_empty(txn)?
                 || !tree_lows.is_empty(txn)?
                 || last_checkpoint.is_some()
@@ -390,7 +370,6 @@ impl<'index> IndexSnapshot<'index> {
             return Ok(());
         };
         if trees_through.is_some_and(|through| through > tip.height)
-            || payloads_through.is_some_and(|through| through > tip.height)
             || last_checkpoint.is_some_and(|height| height > tip.height)
             || last_section.is_some_and(|height| last_checkpoint.is_none_or(|cp| height > cp))
         {

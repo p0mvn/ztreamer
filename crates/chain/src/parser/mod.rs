@@ -14,8 +14,8 @@ use zakura_chain::{
 use crate::{
     epk_shift::shifted_ephemeral_key,
     types::{
-        BlockAtHeightError, CompactSaplingOutput, CompactShieldedAction, CompactTransaction,
-        IronwoodTxPayloads, ParsedCompactBlock, RawBlockError, RawIndexBlock, v7_compact_fee,
+        BlockAtHeightError, CompactIronwoodBundle, CompactSaplingOutput, CompactShieldedAction,
+        CompactTransaction, ParsedCompactBlock, RawBlockError, RawIndexBlock, v7_compact_fee,
     },
 };
 
@@ -139,7 +139,6 @@ struct BlockTransactions {
     sapling_additions: usize,
     orchard_additions: usize,
     ironwood_additions: usize,
-    ironwood_payloads: Vec<IronwoodTxPayloads>,
 }
 
 impl BlockTransactions {
@@ -150,16 +149,11 @@ impl BlockTransactions {
             sapling_additions: 0,
             orchard_additions: 0,
             ironwood_additions: 0,
-            ironwood_payloads: Vec::new(),
         }
     }
 
     /// Adds the commitments of `transaction`. Keeps `transaction` only if it has shielded data.
-    fn push(
-        &mut self,
-        transaction: CompactTransaction,
-        ironwood_payloads: Option<IronwoodTxPayloads>,
-    ) -> Result<(), CompactParseError> {
+    fn push(&mut self, transaction: CompactTransaction) -> Result<(), CompactParseError> {
         let overflow = CompactParseError::CommitmentCount { height: self.height };
         self.sapling_additions = self
             .sapling_additions
@@ -171,13 +165,10 @@ impl BlockTransactions {
             .ok_or(overflow)?;
         self.ironwood_additions = self
             .ironwood_additions
-            .checked_add(transaction.ironwood_actions.len())
+            .checked_add(transaction.ironwood_outputs().count())
             .ok_or(overflow)?;
         if transaction.has_payload() {
             self.transactions.push(transaction);
-            if let Some(payloads) = ironwood_payloads {
-                self.ironwood_payloads.push(payloads);
-            }
         }
         Ok(())
     }
@@ -188,7 +179,6 @@ impl BlockTransactions {
         hash: block::Hash,
         previous_hash: block::Hash,
         time: u32,
-        ironwood_payloads_complete: bool,
     ) -> Result<ParsedCompactBlock, CompactParseError> {
         let height = self.height;
         let overflow = |_| CompactParseError::CommitmentCount { height };
@@ -201,8 +191,6 @@ impl BlockTransactions {
             sapling_additions: self.sapling_additions.try_into().map_err(overflow)?,
             orchard_additions: self.orchard_additions.try_into().map_err(overflow)?,
             ironwood_additions: self.ironwood_additions.try_into().map_err(overflow)?,
-            ironwood_payloads: self.ironwood_payloads,
-            ironwood_payloads_complete,
         })
     }
 }
@@ -242,7 +230,7 @@ pub fn parse_block(block: &RawIndexBlock) -> Result<ParsedCompactBlock, CompactP
     let mut transactions = BlockTransactions::new(height);
     for (index, txid) in block.txids.iter().enumerate() {
         let start = reader.offset();
-        let (compact, payloads) = parse_transaction_from(&mut reader, *txid, index as u64)
+        let compact = parse_transaction_from(&mut reader, *txid, index as u64)
             .map_err(|source| CompactParseError::Transaction { height, index, source })?;
         if reader.offset() - start > MAX_TRANSACTION_BYTES {
             return Err(CompactParseError::Transaction {
@@ -251,10 +239,10 @@ pub fn parse_block(block: &RawIndexBlock) -> Result<ParsedCompactBlock, CompactP
                 source: TransactionParseError::TooLarge,
             });
         }
-        transactions.push(compact, payloads)?;
+        transactions.push(compact)?;
     }
     reader.finish().map_err(|source| CompactParseError::Framing { height, source })?;
-    transactions.into_block(block.hash, previous_hash, time, true)
+    transactions.into_block(block.hash, previous_hash, time)
 }
 
 /// Parses the block header and declared transaction count from raw consensus block bytes.
@@ -300,7 +288,7 @@ pub fn parse_raw_block_with_header(
     let mut transactions = BlockTransactions::new(expected_height);
     for index in 0..header.transaction_count {
         let start = reader.offset();
-        let (mut compact, payloads) =
+        let mut compact =
             parse_transaction_from(&mut reader, transaction::Hash([0; 32]), index as u64).map_err(
                 |source| CompactParseError::Transaction { height: expected_height, index, source },
             )?;
@@ -341,12 +329,12 @@ pub fn parse_raw_block_with_header(
                 }
             })?;
         }
-        transactions.push(compact, payloads)?;
+        transactions.push(compact)?;
     }
     reader
         .finish()
         .map_err(|source| CompactParseError::Framing { height: expected_height, source })?;
-    Ok(transactions.into_block(header.hash, header.previous_hash, header.time, true)?)
+    Ok(transactions.into_block(header.hash, header.previous_hash, header.time)?)
 }
 
 /// Parses a serialized Zcash block at `expected_height` directly into a [`ParsedRawBlock`]
@@ -387,10 +375,9 @@ pub fn parse_zakura_block(
             use zakura_chain::serialization::ZcashSerialize;
             let bytes =
                 transaction.zcash_serialize_to_vec().expect("decoded transaction serializes");
-            let (compact, payloads) =
-                parse_transaction_with_payloads(&bytes, transaction.hash(), index as u64)
-                    .map_err(|source| CompactParseError::Transaction { height, index, source })?;
-            transactions.push(compact, payloads)?;
+            let compact = parse_transaction(&bytes, transaction.hash(), index as u64)
+                .map_err(|source| CompactParseError::Transaction { height, index, source })?;
+            transactions.push(compact)?;
             continue;
         }
         let sapling_spends: Vec<_> = transaction
@@ -429,23 +416,18 @@ pub fn parse_zakura_block(
             }
             _ => 0,
         };
-        transactions.push(
-            CompactTransaction {
-                index: index as u64,
-                txid: transaction.hash(),
-                fee,
-                orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
-                sapling_spends,
-                sapling_outputs,
-                orchard_actions,
-                ironwood_actions,
-                ironwood_bundle_variant: 0,
-            },
-            None,
-        )?;
+        transactions.push(CompactTransaction {
+            index: index as u64,
+            txid: transaction.hash(),
+            fee,
+            orchard_spend_nullifiers: Vec::new(),
+            sapling_spends,
+            sapling_outputs,
+            orchard_actions,
+            ironwood: CompactIronwoodBundle::legacy(ironwood_actions),
+        })?;
     }
-    transactions.into_block(hash, previous_hash, time, true)
+    transactions.into_block(hash, previous_hash, time)
 }
 
 fn compact_action_from_zakura(action: &orchard::Action) -> CompactShieldedAction {
@@ -475,28 +457,20 @@ pub fn parse_stored_block<'a>(
 ) -> Result<ParsedCompactBlock, CompactParseError> {
     let mut compact = BlockTransactions::new(height);
     for (index, (bytes, txid)) in transactions.into_iter().enumerate() {
-        let (transaction, payloads) = parse_transaction_with_payloads(bytes, txid, index as u64)
+        let transaction = parse_transaction(bytes, txid, index as u64)
             .map_err(|source| CompactParseError::Transaction { height, index, source })?;
-        compact.push(transaction, payloads)?;
+        compact.push(transaction)?;
     }
-    compact.into_block(hash, previous_hash, time, true)
+    compact.into_block(hash, previous_hash, time)
 }
 
+/// Parses a serialized transaction into its compact record, including inline `(4, 1)`
+/// `IronwoodJoinSplit` opaque payloads.
 pub fn parse_transaction(
     bytes: &[u8],
     txid: transaction::Hash,
     index: u64,
 ) -> Result<CompactTransaction, TransactionParseError> {
-    parse_transaction_with_payloads(bytes, txid, index).map(|(tx, _)| tx)
-}
-
-/// Parses a serialized transaction and returns its compact record plus any `(4, 1)`
-/// `IronwoodJoinSplit` opaque payloads.
-pub fn parse_transaction_with_payloads(
-    bytes: &[u8],
-    txid: transaction::Hash,
-    index: u64,
-) -> Result<(CompactTransaction, Option<IronwoodTxPayloads>), TransactionParseError> {
     if bytes.len() > MAX_TRANSACTION_BYTES {
         return Err(TransactionParseError::TooLarge);
     }
@@ -511,7 +485,7 @@ fn parse_transaction_from(
     reader: &mut Reader<'_>,
     txid: transaction::Hash,
     index: u64,
-) -> Result<(CompactTransaction, Option<IronwoodTxPayloads>), TransactionParseError> {
+) -> Result<CompactTransaction, TransactionParseError> {
     let start = reader.offset();
     let header = reader.u32()?;
     let version = header & 0x7fff_ffff;
@@ -521,14 +495,11 @@ fn parse_transaction_from(
         txid,
         fee: 0,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_spend_nullifiers: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),
-        ironwood_actions: Vec::new(),
-        ironwood_bundle_variant: 0,
+        ironwood: None,
     };
-    let mut ironwood_payloads = None;
 
     match (version, overwintered) {
         (1, false) => {
@@ -570,17 +541,17 @@ fn parse_transaction_from(
             reader.transparent_bundle()?;
             (compact.sapling_spends, compact.sapling_outputs) = reader.sapling_v5()?;
             compact.orchard_actions = reader.actions(false)?;
-            compact.ironwood_actions = reader.actions(true)?;
+            compact.ironwood = CompactIronwoodBundle::legacy(reader.actions(true)?);
         }
         (7, true) => {
             reader.version_group(V7_GROUP_ID)?;
             reader.skip(V7_HEADER_COMMON_BYTES)?;
-            ironwood_payloads = v7::parse_v7_bundles(reader, start, &mut compact)?;
+            v7::parse_v7_bundles(reader, start, &mut compact)?;
         }
         _ => return Err(TransactionParseError::UnsupportedHeader { header }),
     }
 
-    Ok((compact, ironwood_payloads))
+    Ok(compact)
 }
 
 #[cfg(test)]

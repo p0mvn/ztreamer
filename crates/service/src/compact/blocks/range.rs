@@ -2,7 +2,7 @@
 
 use tonic::Status;
 use zakura_chain::block;
-use ztreamer_index::index::IndexError;
+use ztreamer_index::index::{BlockId, IndexError, IndexSnapshot};
 use ztreamer_protocol::proto;
 
 use super::super::reorganized;
@@ -20,7 +20,7 @@ pub(crate) struct RangeCursor {
     next_height: Option<u32>,
     end: u32,
     ascending: bool,
-    durable_tip: Option<u32>,
+    durable_tip: Option<BlockId>,
     // (hash, previous_hash) of the last block sent or loaded; every subsequent chunk must link
     // onto it.
     last: Option<(block::Hash, block::Hash)>,
@@ -28,8 +28,8 @@ pub(crate) struct RangeCursor {
 
 impl RangeCursor {
     /// Creates a cursor covering `start..=end` (or descending `end..=start`), splitting durable
-    /// and volatile chunks at `durable_tip`.
-    pub(crate) const fn new(start: u32, end: u32, durable_tip: Option<u32>) -> Self {
+    /// and volatile chunks at `durable_tip` and pinning its block identity across durable reads.
+    pub(crate) const fn new(start: u32, end: u32, durable_tip: Option<BlockId>) -> Self {
         Self { next_height: Some(start), end, ascending: start <= end, durable_tip, last: None }
     }
 
@@ -42,9 +42,30 @@ impl RangeCursor {
     /// has finished or stopped on an error.
     pub(crate) fn next_chunk(&self) -> Option<(u32, u32, bool)> {
         let height = self.next_height?;
-        let (chunk_end, durable) =
-            range_chunk_end(height, self.end, self.ascending, self.durable_tip);
+        let (chunk_end, durable) = range_chunk_end(
+            height,
+            self.end,
+            self.ascending,
+            self.durable_tip.map(|tip| tip.height),
+        );
         Some((height, chunk_end, durable))
+    }
+
+    /// Verifies that the durable tip pinned at admission is still on the canonical chain before
+    /// reading the first durable chunk, so a reorg between admission and first poll cannot
+    /// silently switch branches. Once a block has been loaded, [`Self::check_continuity`] enforces
+    /// hash-link continuity across every subsequent chunk.
+    pub(crate) fn check_durable_anchor(
+        &mut self,
+        index_snapshot: &IndexSnapshot<'_>,
+    ) -> Result<(), IndexError> {
+        if self.last.is_none()
+            && let Some(anchor) = self.durable_tip
+            && !index_snapshot.contains_block(anchor)?
+        {
+            return Err(IndexError::Coverage { height: self.next_height.unwrap_or(anchor.height) });
+        }
+        Ok(())
     }
 
     /// Latches the cursor closed after a chunk read failure and converts `error` into a gRPC

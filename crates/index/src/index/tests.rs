@@ -836,6 +836,7 @@ fn seal_fails_for_a_mutable_row_without_shielded_data() {
     let envelope = 1 + size_of::<u32>() + 2 * size_of::<block::Hash>();
     let mut damaged = row[..envelope].to_vec();
     damaged.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    damaged.extend_from_slice(&0u32.to_be_bytes());
     damaged.extend_from_slice(&payload);
     CompactBlockRecord::decode(&damaged).unwrap();
     index.tables.mutable_blocks.put(&mut txn, 5, &damaged).unwrap();
@@ -1398,144 +1399,213 @@ fn recovery_format_mismatch_clears_and_rebuilds_and_continuity_checks_recovery_t
 }
 
 #[test]
-fn ironwood_payloads_store_only_v1_blocks_and_unwind_on_reorg() {
-    use ztreamer_chain::{test_utils::parsed, types::IronwoodTxPayloads};
-
-    let dir = tempfile::tempdir().unwrap();
-    let index = open_index(dir.path());
-    let mut blocks: Vec<_> = (0..=10).map(|height| parsed(record(height, Vec::new()))).collect();
-    // Block 4 and block 7 both carry fixed-width (4, 1) IronwoodJoinSplit payloads.
-    let p4 = IronwoodTxPayloads {
-        tx_index: 2,
-        action_count: 2,
-        payload_len: ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
-        raw_bytes: (0..2 * ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES)
-            .map(|i| (i & 0xff) as u8)
-            .collect(),
-    };
-    let p7 = IronwoodTxPayloads {
-        tx_index: 1,
-        action_count: 3,
-        payload_len: ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
-        raw_bytes: vec![0x5a; 3 * ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES],
-    };
-    blocks[4].ironwood_payloads = vec![p4.clone()];
-    blocks[7].ironwood_payloads = vec![p7.clone()];
-
-    let mut builder = OrderedBuilder::new(index.state().unwrap(), 1_000_000).unwrap();
-    for block in blocks {
-        builder.push(block).unwrap();
-    }
-    let batch = builder.build_batch(Some(10), None, 1_000_000).unwrap().unwrap();
-    let state = index.write(batch).unwrap();
-
-    let snap = index.latest().unwrap();
-    for h in 0..=10 {
-        match h {
-            4 => assert_eq!(snap.ironwood_payloads(h).unwrap(), Some(vec![p4.clone()])),
-            7 => assert_eq!(snap.ironwood_payloads(h).unwrap(), Some(vec![p7.clone()])),
-            _ => assert_eq!(snap.ironwood_payloads(h).unwrap(), None),
-        }
-    }
-    drop(snap);
-    // Only 2 rows stored in ironwood_payloads (0 rows for all other heights).
-    let txn = index.env.read_txn().unwrap();
-    assert_eq!(index.tables.ironwood_payloads.len(&txn).unwrap(), 2);
-    drop(txn);
-
-    // Reorg back to height 5 removes block 7's payload row while preserving block 4's row.
-    let replacement: Vec<_> = (6..=8)
-        .map(|h| {
-            let mut r = record(h, Vec::new());
-            r.hash.0[31] ^= 0xaa;
-            r.previous_hash = if h == 6 {
-                record(5, Vec::new()).hash
-            } else {
-                let mut p = record(h - 1, Vec::new()).hash;
-                p.0[31] ^= 0xaa;
-                p
-            };
-            r
-        })
-        .collect();
-    index
-        .replace_mutable_suffix_with_payloads(
-            state.generation(),
-            BlockId::new(5, record(5, Vec::new()).hash),
-            replacement,
-            &[],
-            true,
-            None,
-        )
-        .unwrap();
-
-    let snap = index.latest().unwrap();
-    assert_eq!(snap.ironwood_payloads(4).unwrap(), Some(vec![p4]));
-    assert_eq!(snap.ironwood_payloads(7).unwrap(), None);
-}
-
-#[test]
-fn seed_pre_nu9_coverage_allows_imported_index_to_cross_nu9_activation() {
+fn self_contained_joinsplit_payloads_survive_seal_install_and_reorg() {
     use ztreamer_chain::{
-        codec::encode_range,
-        types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodBlockPayloads, IronwoodTxPayloads},
+        codec::{EncodedBlockRef, encode_range},
+        test_utils::parsed,
+        types::{
+            CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit, CompactTransaction,
+            IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodOpaquePayload,
+        },
     };
     use ztreamer_snapshot::manifest_entry::ManifestEntry;
 
     use super::range_meta::{RangeMeta, VerifyState};
 
-    let dir = tempfile::tempdir().unwrap();
-    let index = open_index(dir.path());
-    let records: Vec<_> = (0..RANGE_SIZE).map(|height| record(height, Vec::new())).collect();
-    let blob = encode_range(&records).unwrap();
+    let make_joinsplit_tx = |byte: u8| {
+        let output = |b: u8| CompactIronwoodOutput {
+            commitment: [b; 32],
+            ephemeral_key: [b ^ 0x11; 32],
+            ciphertext: [b ^ 0x22; 52],
+            opaque_payload: IronwoodOpaquePayload::filled(b),
+        };
+        CompactTransaction {
+            index: 1,
+            txid: zakura_chain::transaction::Hash([byte; 32]),
+            fee: 10_000,
+            sapling_spends: Vec::new(),
+            sapling_outputs: Vec::new(),
+            orchard_spend_nullifiers: Vec::new(),
+            orchard_actions: Vec::new(),
+            ironwood: Some(CompactIronwoodBundle::JoinSplits(vec![CompactJoinSplit {
+                nullifiers: vec![[byte; 32], [byte ^ 1; 32]],
+                outputs: vec![output(byte), output(byte.wrapping_add(1))],
+            }])),
+        }
+    };
+
+    // Build a full sealed range with a JoinSplit block at height 42, plus mutable blocks above it.
+    let mut records: Vec<_> = (0..=RANGE_SIZE + 5)
+        .map(|h| {
+            let txs = match h {
+                42 => vec![make_joinsplit_tx(0x42)],
+                h if h == RANGE_SIZE + 2 => vec![make_joinsplit_tx(0xa2)],
+                _ => Vec::new(),
+            };
+            record(h, txs)
+        })
+        .collect();
+    let mut sizes = TreeSizes::default();
+    for r in &mut records {
+        sizes = sizes.checked_add(r.additions()).unwrap();
+        r.end_tree_sizes = sizes;
+    }
+
+    let src_dir = tempfile::tempdir().unwrap();
+    let source = open_index(src_dir.path());
+    let mut builder = OrderedBuilder::new(source.state().unwrap(), 8 << 20).unwrap();
+    for r in &records {
+        builder.push(parsed(r.clone())).unwrap();
+    }
+    let batch =
+        builder.build_batch(Some(RANGE_SIZE + 5), Some(RANGE_SIZE - 1), 8 << 20).unwrap().unwrap();
+    let state = source.write(batch).unwrap();
+
+    // Sealed range carries the full self-contained payload tail inside the single blob.
+    let src_snap = source.latest().unwrap();
+    assert!(src_snap.contains_block(BlockId::new(42, records[42].hash)).unwrap());
+    assert_eq!(src_snap.block::<CompactBlockRecord>(42).unwrap(), records[42]);
+    let mut seen_tail = Vec::new();
+    src_snap
+        .read_encoded_blocks(42, 42, |raw: EncodedBlockRef<'_>| {
+            seen_tail.extend_from_slice(raw.ironwood_payloads);
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(seen_tail.len(), 2 * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
+    assert!(seen_tail[..IRONWOOD_OPAQUE_PAYLOAD_BYTES].iter().all(|&b| b == 0x42));
+    assert!(seen_tail[IRONWOOD_OPAQUE_PAYLOAD_BYTES..].iter().all(|&b| b == 0x43));
+
+    // Replicating that exact sealed range blob to a fresh replica preserves every payload byte
+    // with zero sidecar table or coverage watermark.
+    let blob = src_snap.sealed_range(0).unwrap().unwrap();
+    drop(src_snap);
     let meta = RangeMeta {
-        entry: ManifestEntry::from_records_and_blob(&records, &blob),
-        state: VerifyState::Unverified,
+        entry: ManifestEntry::from_records_and_blob(&records[..RANGE_SIZE as usize], &blob),
+        state: VerifyState::Verified,
         verified_by: None,
         verified_at: None,
         attested: None,
         sampled_heights: Vec::new(),
     };
-    let state = index.install_sealed_range(0, &blob, &meta).unwrap();
-    assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), None);
+    let replica_dir = tempfile::tempdir().unwrap();
+    let replica = open_index(replica_dir.path());
+    let checked = CheckedRange::check(blob.clone().into(), &meta.entry).unwrap();
+    replica.install_checked_range(&checked, &meta).unwrap();
+    assert_eq!(replica.latest().unwrap().block::<CompactBlockRecord>(42).unwrap(), records[42]);
 
-    // If NU9 was already active at or below the durable tip (RANGE_SIZE - 1), seeding refuses.
-    assert!(!index.seed_pre_nu9_ironwood_payloads_coverage(RANGE_SIZE - 1).unwrap());
-    assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), None);
-
-    // With NU9 activating at RANGE_SIZE, every imported block is pre-NU9, so seeding initializes
-    // coverage to RANGE_SIZE - 1 and subsequent complete appends advance seamlessly across NU9.
-    assert!(index.seed_pre_nu9_ironwood_payloads_coverage(RANGE_SIZE).unwrap());
-    assert!(!index.seed_pre_nu9_ironwood_payloads_coverage(RANGE_SIZE).unwrap());
-    assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), Some(RANGE_SIZE - 1));
-
-    let p_nu9 = IronwoodTxPayloads {
-        tx_index: 1,
-        action_count: 1,
-        payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
-        raw_bytes: vec![0xab; IRONWOOD_OPAQUE_PAYLOAD_BYTES],
-    };
-    let mut builder = OrderedBuilder::new(state, 4 << 20).unwrap();
-    let mut nu9_block = parsed(record(RANGE_SIZE, Vec::new()));
-    nu9_block.ironwood_payloads = vec![p_nu9.clone()];
-    builder.push(nu9_block).unwrap();
-    let batch = builder.build_batch(Some(RANGE_SIZE), None, 4 << 20).unwrap().unwrap();
-    let next_state = index.write(batch).unwrap();
-
-    let snap = index.latest().unwrap();
-    assert_eq!(snap.ironwood_payloads_through().unwrap(), Some(RANGE_SIZE));
-    assert_eq!(snap.ironwood_payloads(RANGE_SIZE).unwrap(), Some(vec![p_nu9.clone()]));
-
-    // Suffix replacement must refuse payload entries at or below the retained ancestor height.
-    let err = index
-        .replace_mutable_suffix_with_payloads(
-            next_state.generation(),
-            BlockId::new(RANGE_SIZE - 1, record(RANGE_SIZE - 1, Vec::new()).hash),
-            Vec::new(),
-            &[IronwoodBlockPayloads { height: RANGE_SIZE - 1, entries: vec![p_nu9] }],
-            true,
+    // Mutable suffix replacement atomically replaces both compact data and inline payloads.
+    let mut reorged = record(RANGE_SIZE + 2, vec![make_joinsplit_tx(0xbb)]);
+    reorged.hash.0[31] ^= 0xaa;
+    reorged.previous_hash = records[(RANGE_SIZE + 1) as usize].hash;
+    reorged.end_tree_sizes =
+        records[(RANGE_SIZE + 1) as usize].end_tree_sizes.checked_add(reorged.additions()).unwrap();
+    source
+        .replace_mutable_suffix(
+            state.generation(),
+            BlockId::new(RANGE_SIZE + 1, records[(RANGE_SIZE + 1) as usize].hash),
+            vec![reorged.clone()],
             None,
         )
-        .unwrap_err();
-    assert!(matches!(err, IndexError::Continuity { height } if height == RANGE_SIZE - 1));
+        .unwrap();
+    let after = source.latest().unwrap();
+    assert_eq!(after.block::<CompactBlockRecord>(RANGE_SIZE + 2).unwrap(), reorged);
+    assert!(
+        !after
+            .contains_block(BlockId::new(RANGE_SIZE + 2, records[(RANGE_SIZE + 2) as usize].hash))
+            .unwrap()
+    );
+    drop(after);
+
+    // Deep reorg across the sealed boundary replaces the sealed JoinSplit payload atomically.
+    let mut deep_fork = Vec::new();
+    let mut deep_prev = records[41].hash;
+    let mut deep_sizes = records[41].end_tree_sizes;
+    for h in 42..=(RANGE_SIZE + 2) {
+        let txs = if h == 42 { vec![make_joinsplit_tx(0xdd)] } else { Vec::new() };
+        let mut r = record(h, txs);
+        r.hash.0[31] ^= 0x55;
+        r.previous_hash = deep_prev;
+        deep_sizes = deep_sizes.checked_add(r.additions()).unwrap();
+        r.end_tree_sizes = deep_sizes;
+        deep_prev = r.hash;
+        deep_fork.push(r);
+    }
+    let after_state = source.state().unwrap();
+    source
+        .replace_deep_suffix(
+            after_state.generation(),
+            BlockId::new(41, records[41].hash),
+            deep_fork.clone(),
+            Some(RANGE_SIZE - 1),
+        )
+        .unwrap();
+    let deep_snap = source.latest().unwrap();
+    assert_eq!(deep_snap.block::<CompactBlockRecord>(42).unwrap(), deep_fork[0]);
+    let mut deep_tail = Vec::new();
+    deep_snap
+        .read_encoded_blocks(42, 42, |block: EncodedBlockRef<'_>| {
+            deep_tail.extend_from_slice(block.ironwood_payloads);
+            Ok(true)
+        })
+        .unwrap();
+    assert!(deep_tail[..IRONWOOD_OPAQUE_PAYLOAD_BYTES].iter().all(|&b| b == 0xdd));
+    assert!(deep_tail[IRONWOOD_OPAQUE_PAYLOAD_BYTES..].iter().all(|&b| b == 0xde));
+
+    // Canonical check rejects an imported range blob carrying an unknown/unallocated tag (15)
+    // while preserving exact canonical outer field order (tag 7 before tag 8).
+    let mut noncanonical_records: Vec<_> = (0..RANGE_SIZE).map(|h| record(h, Vec::new())).collect();
+    noncanonical_records[0].transactions.push(make_joinsplit_tx(0x11));
+    noncanonical_records[0].end_tree_sizes.ironwood = 2;
+    for r in &mut noncanonical_records[1..] {
+        r.end_tree_sizes.ironwood = 2;
+    }
+    let mut rows: Vec<_> = noncanonical_records.iter().map(|r| r.encode().unwrap()).collect();
+    // Inject unknown field 15 into block 0's compact protobuf (ignored by prost decode, caught by
+    // canonical re-encode comparison).
+    let mut raw0 = noncanonical_records[0].to_proto();
+    let meta = raw0.chain_metadata.take().unwrap();
+    let mut tx_bytes = prost::Message::encode_to_vec(&raw0.vtx[0]);
+    prost::encoding::bytes::encode(15, &vec![0x99; 32], &mut tx_bytes);
+    raw0.vtx.clear();
+    let mut payload = prost::Message::encode_to_vec(&raw0);
+    prost::encoding::bytes::encode(7, &tx_bytes, &mut payload);
+    prost::encoding::message::encode(8, &meta, &mut payload);
+    let tail_bytes = 2 * IRONWOOD_OPAQUE_PAYLOAD_BYTES;
+    let tail = rows[0][rows[0].len() - tail_bytes..].to_vec();
+    let mut mutated = rows[0][..1 + 4 + 32 + 32].to_vec();
+    mutated.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    mutated.extend_from_slice(&2u32.to_be_bytes());
+    mutated.extend_from_slice(&payload);
+    mutated.extend_from_slice(&tail);
+    rows[0] = mutated;
+    let bad_blob = ztreamer_chain::codec::encode_range_from_bytes(
+        &rows.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut bad_meta = RangeMeta {
+        entry: ManifestEntry::from_records_and_blob(&noncanonical_records, &bad_blob),
+        state: VerifyState::Verified,
+        verified_by: None,
+        verified_at: None,
+        attested: None,
+        sampled_heights: Vec::new(),
+    };
+    bad_meta.entry.end_tree_sizes.ironwood = 2;
+    assert!(CheckedRange::check(bad_blob.clone().into(), &bad_meta.entry).is_err());
+    let reject_dir = tempfile::tempdir().unwrap();
+    let reject_index = open_index(reject_dir.path());
+    assert!(reject_index.install_sealed_range(0, &bad_blob, &bad_meta).is_err());
+
+    // Sanity check: unmodified canonical range installs cleanly.
+    let good_blob = encode_range(&noncanonical_records).unwrap();
+    let good_meta = RangeMeta {
+        entry: ManifestEntry::from_records_and_blob(&noncanonical_records, &good_blob),
+        state: VerifyState::Verified,
+        verified_by: None,
+        verified_at: None,
+        attested: None,
+        sampled_heights: Vec::new(),
+    };
+    reject_index.install_sealed_range(0, &good_blob, &good_meta).unwrap();
 }

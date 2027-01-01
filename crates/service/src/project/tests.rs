@@ -158,13 +158,13 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
     }
 
     // Invalid pool types take precedence over UNIMPLEMENTED for IRONWOOD_OPAQUE_PAYLOADS.
-    for ironwood_join_split_payload_support in [false, true] {
+    for pq_shielded_support in [false, true] {
         for invalid in [0, 99] {
             assert_eq!(
                 PoolSelection::from_mempool_request(
                     &[proto::PoolType::IronwoodOpaquePayloads as i32, invalid],
                     false,
-                    ironwood_join_split_payload_support,
+                    pq_shielded_support,
                 )
                 .unwrap_err()
                 .code(),
@@ -175,7 +175,7 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
                     &[proto::PoolType::IronwoodOpaquePayloads as i32, invalid],
                     false,
                     false,
-                    ironwood_join_split_payload_support,
+                    pq_shielded_support,
                 )
                 .unwrap_err()
                 .code(),
@@ -234,14 +234,14 @@ fn project_encoded_block_into_reuses_scratch_and_matches_decoded_projection() {
     let mut sapling_spend_only = every_pool_record();
     sapling_spend_only.transactions[0].sapling_outputs.clear();
     sapling_spend_only.transactions[0].orchard_actions.clear();
-    sapling_spend_only.transactions[0].ironwood_actions.clear();
+    sapling_spend_only.transactions[0].ironwood = None;
     sapling_spend_only.end_tree_sizes = TreeSizes::default();
     records.push(sapling_spend_only);
 
     let mut orchard_only = every_pool_record();
     orchard_only.transactions[0].sapling_spends.clear();
     orchard_only.transactions[0].sapling_outputs.clear();
-    orchard_only.transactions[0].ironwood_actions.clear();
+    orchard_only.transactions[0].ironwood = None;
     records.push(orchard_only);
 
     let mut empty_zero_trees = every_pool_record();
@@ -303,7 +303,7 @@ fn encoded_projection_passthrough_fast_path_preserves_wire_semantics() {
     let mut orchard_block = every_pool_record();
     orchard_block.transactions[0].sapling_spends.clear();
     orchard_block.transactions[0].sapling_outputs.clear();
-    orchard_block.transactions[0].ironwood_actions.clear();
+    orchard_block.transactions[0].ironwood = None;
     let orchard_raw = orchard_block.to_proto().encode_to_vec();
     out.clear();
     assert!(WireProjector::new(orchard, false).project_fields(&orchard_raw, &mut out).unwrap());
@@ -320,7 +320,7 @@ fn encoded_projection_passthrough_fast_path_preserves_wire_semantics() {
     let mut spend_only = every_pool_record();
     spend_only.transactions[0].sapling_outputs.clear();
     spend_only.transactions[0].orchard_actions.clear();
-    spend_only.transactions[0].ironwood_actions.clear();
+    spend_only.transactions[0].ironwood = None;
     spend_only.end_tree_sizes = TreeSizes::default();
     let spend_raw = spend_only.to_proto().encode_to_vec();
     out.clear();
@@ -1070,13 +1070,29 @@ fn an_empty_mempool_projects_to_nothing() {
 }
 
 fn key_switch_record() -> CompactBlockRecord {
+    use ztreamer_chain::types::{
+        CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit, IronwoodOpaquePayload,
+    };
+
     let mut record = every_pool_record();
     let tx = &mut record.transactions[0];
     tx.sapling_spends.clear();
     tx.sapling_outputs.clear();
     tx.orchard_actions.clear();
     tx.orchard_spend_nullifiers = vec![[3; 32], [4; 32]];
-    tx.ironwood_spend_nullifiers = vec![[7; 32], [8; 32]];
+    let a = tx.legacy_ironwood_actions()[0];
+    let mut nullifiers = vec![a.nullifier; 2];
+    nullifiers.extend([[7; 32]; 8]);
+    let output = CompactIronwoodOutput {
+        commitment: a.commitment,
+        ephemeral_key: a.ephemeral_key,
+        ciphertext: a.ciphertext,
+        opaque_payload: IronwoodOpaquePayload::filled(0xab),
+    };
+    tx.ironwood = Some(CompactIronwoodBundle::JoinSplits(vec![CompactJoinSplit {
+        nullifiers,
+        outputs: vec![output.clone(), output],
+    }]));
     record
 }
 
@@ -1095,11 +1111,15 @@ fn key_switch_spends_are_visible_only_in_the_requested_pool() {
         let tx = &block.vtx[0];
         assert_eq!(tx.orchard_spend_nullifiers, [vec![3; 32], vec![4; 32]]);
         assert!(tx.actions.is_empty() && tx.ironwood_actions.is_empty());
+        assert!(tx.ironwood_join_splits.is_empty());
+        assert_eq!(tx.ironwood_bundle_variant, 0);
         assert_eq!(convert_transaction(&record.transactions[0], orchard).as_ref(), Some(tx));
         let destination = project_block(record.to_proto(), ironwood, nullifiers);
         assert!(destination.vtx[0].orchard_spend_nullifiers.is_empty());
-        assert_eq!(destination.vtx[0].ironwood_spend_nullifiers, [vec![7; 32], vec![8; 32]]);
-        assert!(tx.ironwood_spend_nullifiers.is_empty());
+        assert_eq!(destination.vtx[0].ironwood_bundle_variant, 1);
+        let r = &destination.vtx[0].ironwood_join_splits[0];
+        assert_eq!(r.nullifiers.len(), 10);
+        assert_eq!(r.outputs.len(), if nullifiers { 0 } else { 2 });
     }
 }
 
@@ -1110,14 +1130,22 @@ fn mempool_projects_variant_1_ironwood_opaque_payloads_and_excludes_suffixes() {
     let entries = [(wire.to_vec(), txid)];
     let expected_len = ztreamer_chain::types::IRONWOOD_OPAQUE_PAYLOAD_BYTES;
 
+    let payloads = |tx: &proto::CompactTx| {
+        tx.ironwood_join_splits
+            .iter()
+            .flat_map(|r| &r.outputs)
+            .map(|o| o.opaque_payload.clone())
+            .collect::<Vec<_>>()
+    };
+
     // Default shielded request reports variant 1 without payloads.
     let default = compact_mempool_txs(&entries, PoolSelection::ALL_SHIELDED, &[]).unwrap();
     assert_eq!(default.len(), 1);
-    assert_eq!(default[0].ironwood_actions.len(), 7);
+    assert_eq!(default[0].ironwood_join_splits.len(), 2);
     assert_eq!(default[0].ironwood_bundle_variant, 1);
-    assert!(default[0].ironwood_opaque_payloads.is_empty());
+    assert!(payloads(&default[0]).iter().all(Vec::is_empty));
 
-    // Combined [IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS] returns actions and full-width payloads.
+    // Combined [IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS] returns JoinSplits and full-width payloads.
     let combined_pools = PoolSelection::from_mempool_request(
         &[proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32],
         false,
@@ -1126,12 +1154,13 @@ fn mempool_projects_variant_1_ironwood_opaque_payloads_and_excludes_suffixes() {
     .unwrap();
     let combined = compact_mempool_txs(&entries, combined_pools, &[]).unwrap();
     assert_eq!(combined.len(), 1);
-    assert_eq!(combined[0].ironwood_actions.len(), 7);
+    assert_eq!(combined[0].ironwood_join_splits.len(), 2);
     assert_eq!(combined[0].ironwood_bundle_variant, 1);
-    assert_eq!(combined[0].ironwood_opaque_payloads.len(), 7);
-    assert!(combined[0].ironwood_opaque_payloads.iter().all(|p| p.len() == expected_len));
+    let combined_payloads = payloads(&combined[0]);
+    assert_eq!(combined_payloads.len(), 7);
+    assert!(combined_payloads.iter().all(|p| p.len() == expected_len));
 
-    // Payload-only request retains variant 1 with empty actions and full-width payloads.
+    // Payload-only request retains variant 1 and record/output boundaries with full-width payloads.
     let payload_only_pools = PoolSelection::from_mempool_request(
         &[proto::PoolType::IronwoodOpaquePayloads as i32],
         false,
@@ -1142,7 +1171,8 @@ fn mempool_projects_variant_1_ironwood_opaque_payloads_and_excludes_suffixes() {
     assert_eq!(payload_only.len(), 1);
     assert!(payload_only[0].ironwood_actions.is_empty());
     assert_eq!(payload_only[0].ironwood_bundle_variant, 1);
-    assert_eq!(payload_only[0].ironwood_opaque_payloads, combined[0].ironwood_opaque_payloads);
+    assert!(payload_only[0].ironwood_join_splits.iter().all(|r| r.nullifiers.is_empty()));
+    assert_eq!(payloads(&payload_only[0]), combined_payloads);
 
     // exclude_txid_suffixes applies before payload projection.
     let excluded =
@@ -1152,56 +1182,69 @@ fn mempool_projects_variant_1_ironwood_opaque_payloads_and_excludes_suffixes() {
 
 #[test]
 fn wire_payload_splice_matches_prost_bytes_and_rejects_malformed_rows_with_rollback() {
-    use ztreamer_chain::types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloadsRef};
+    use ztreamer_chain::types::{
+        CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit,
+        IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodOpaquePayload,
+    };
+
+    let p0 = [0xaa; IRONWOOD_OPAQUE_PAYLOAD_BYTES];
+    let p1 = [0xbb; IRONWOOD_OPAQUE_PAYLOAD_BYTES];
+    let mk_out =
+        |a: CompactShieldedAction, p: [u8; IRONWOOD_OPAQUE_PAYLOAD_BYTES]| CompactIronwoodOutput {
+            commitment: a.commitment,
+            ephemeral_key: a.ephemeral_key,
+            ciphertext: a.ciphertext,
+            opaque_payload: IronwoodOpaquePayload::new(p),
+        };
 
     let mut record = every_pool_record();
     record.transactions[0].index = 1;
-    record.transactions[0].ironwood_actions = vec![action(12), action(13)];
-    record.transactions[0].ironwood_bundle_variant = 1;
+    record.transactions[0].ironwood = Some(CompactIronwoodBundle::JoinSplits(vec![
+        CompactJoinSplit {
+            nullifiers: vec![action(12).nullifier, action(13).nullifier],
+            outputs: vec![mk_out(action(12), p0), mk_out(action(13), p1)],
+        },
+        CompactJoinSplit {
+            nullifiers: vec![action(14).nullifier, action(15).nullifier],
+            outputs: vec![mk_out(action(14), p1), mk_out(action(15), p0)],
+        },
+    ]));
     let v0_tx = CompactTransaction {
         index: 3,
         txid: transaction::Hash([0x33; 32]),
         fee: 1_000,
         orchard_spend_nullifiers: Vec::new(),
-        ironwood_spend_nullifiers: Vec::new(),
         sapling_spends: Vec::new(),
         sapling_outputs: Vec::new(),
         orchard_actions: Vec::new(),
-        ironwood_actions: vec![action(14)],
-        ironwood_bundle_variant: 0,
+        ironwood: CompactIronwoodBundle::legacy(vec![action(16)]),
     };
     record.transactions.push(v0_tx);
 
-    let encoded_block = record.to_proto().encode_to_vec();
-    let p0 = vec![0xaa; IRONWOOD_OPAQUE_PAYLOAD_BYTES];
-    let p1 = vec![0xbb; IRONWOOD_OPAQUE_PAYLOAD_BYTES];
-    let mut raw = Vec::with_capacity(2 * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
-    raw.extend_from_slice(&p0);
-    raw.extend_from_slice(&p1);
-    let good = IronwoodTxPayloadsRef {
-        tx_index: 1,
-        action_count: 2,
-        payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
-        raw_bytes: &raw,
-    };
+    let mut encoded_block = Vec::new();
+    let mut tail = Vec::new();
+    record.encode_wire_parts(true, &mut encoded_block, &mut tail);
 
-    // Byte-for-byte Prost parity for both `[IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS]` and
-    // `[IRONWOOD_OPAQUE_PAYLOADS]`-only selections (field 14 emitted before field 15).
+    // Byte-for-byte Prost parity for `[IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS]` and
+    // `[IRONWOOD_OPAQUE_PAYLOADS]`-only selections.
     for pool_types in [
         vec![proto::PoolType::Ironwood as i32, proto::PoolType::IronwoodOpaquePayloads as i32],
         vec![proto::PoolType::IronwoodOpaquePayloads as i32],
     ] {
         let pools = PoolSelection::from_range_request(&pool_types, false, false, true).unwrap();
         let mut expected_block = record.to_proto();
-        expected_block.vtx[0].ironwood_opaque_payloads = vec![p0.clone(), p1.clone()];
+        let outputs0 = &mut expected_block.vtx[0].ironwood_join_splits[0].outputs;
+        outputs0[0].opaque_payload = p0.to_vec();
+        outputs0[1].opaque_payload = p1.to_vec();
+        let outputs1 = &mut expected_block.vtx[0].ironwood_join_splits[1].outputs;
+        outputs1[0].opaque_payload = p1.to_vec();
+        outputs1[1].opaque_payload = p0.to_vec();
         let mut expected_block = project_block(expected_block, pools, false);
         expected_block.ironwood_opaque_payloads_included = true;
 
         let mut projector = WireProjector::new(pools, false);
         let mut out = Vec::new();
-        projector
-            .project_into_with_ironwood_payloads(record.height, &encoded_block, &[good], &mut out)
-            .unwrap();
+        projector.project_into_with_ironwood_payloads(&encoded_block, &tail, &mut out).unwrap();
         assert_eq!(out, expected_block.encode_to_vec());
     }
 
@@ -1215,47 +1258,33 @@ fn wire_payload_splice_matches_prost_bytes_and_rejects_malformed_rows_with_rollb
     .unwrap();
     let mut projector = WireProjector::new(pools, false);
     let prefix = b"retained-prefix".to_vec();
-    let bad_cases: Vec<(&str, Vec<IronwoodTxPayloadsRef<'_>>)> = vec![
-        ("missing variant-1 row", vec![]),
-        (
-            "unexpected row for variant-0 tx",
-            vec![
-                good,
-                IronwoodTxPayloadsRef {
-                    tx_index: 3,
-                    action_count: 1,
-                    payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
-                    raw_bytes: &p0,
-                },
-            ],
-        ),
-        (
-            "action count mismatch",
-            vec![IronwoodTxPayloadsRef {
-                tx_index: 1,
-                action_count: 1,
-                payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
-                raw_bytes: &p0,
-            }],
-        ),
-        (
-            "trailing unmatched row",
-            vec![
-                good,
-                IronwoodTxPayloadsRef {
-                    tx_index: 99,
-                    action_count: 1,
-                    payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
-                    raw_bytes: &p0,
-                },
-            ],
-        ),
-        ("non-increasing tx_index", vec![good, good]),
+    let mut extra_tail = tail.clone();
+    extra_tail.extend_from_slice(&p0);
+    let short_tail = &tail[..tail.len() - IRONWOOD_OPAQUE_PAYLOAD_BYTES];
+    let unaligned_tail = &tail[..tail.len() - 1];
+
+    // Variant 1 with zero JoinSplits must also be rejected even with an empty tail.
+    let mut missing_js_block = record.to_proto();
+    missing_js_block.vtx[0].ironwood_join_splits.clear();
+    let missing_js_bytes = missing_js_block.encode_to_vec();
+
+    // JoinSplits with variant 0 must also be rejected.
+    let mut missing_v1_block = record.to_proto();
+    missing_v1_block.vtx[0].ironwood_bundle_variant = 0;
+    let missing_v1_bytes = missing_v1_block.encode_to_vec();
+
+    let bad_cases: Vec<(&str, &[u8], &[u8])> = vec![
+        ("missing tail", &encoded_block, &[]),
+        ("short tail", &encoded_block, short_tail),
+        ("extra tail", &encoded_block, &extra_tail),
+        ("unaligned tail", &encoded_block, unaligned_tail),
+        ("variant 1 without joinsplits", &missing_js_bytes, &[]),
+        ("joinsplits without variant 1", &missing_v1_bytes, &tail),
     ];
-    for (label, entries) in bad_cases {
+    for (label, block_bytes, tail_bytes) in bad_cases {
         let mut out = prefix.clone();
         let err = projector
-            .project_into_with_ironwood_payloads(record.height, &encoded_block, &entries, &mut out)
+            .project_into_with_ironwood_payloads(block_bytes, tail_bytes, &mut out)
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal, "{label}");
         assert_eq!(out, prefix, "{label}: output buffer must roll back on error");
@@ -1273,7 +1302,6 @@ fn every_pool_record() -> CompactBlockRecord {
             txid: transaction::Hash([6; 32]),
             fee: 20_000,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends: vec![[7; 32]],
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [8; 32],
@@ -1281,8 +1309,7 @@ fn every_pool_record() -> CompactBlockRecord {
                 ciphertext: [10; 52],
             }],
             orchard_actions: vec![action(11)],
-            ironwood_actions: vec![action(12)],
-            ironwood_bundle_variant: 0,
+            ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![action(12)]),
         }],
         end_tree_sizes: TreeSizes { sapling: 13, orchard: 14, ironwood: 15 },
     }

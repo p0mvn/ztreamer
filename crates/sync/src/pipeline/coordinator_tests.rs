@@ -115,7 +115,9 @@ fn prepared(height: u32) -> ParsedCompactBlock {
 }
 
 fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCompactBlock {
-    use ztreamer_chain::types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloads};
+    use ztreamer_chain::types::{
+        CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit, IronwoodOpaquePayload,
+    };
 
     let count = height % 3; // Empty, light, and heavier blocks; all three pools.
     let action = CompactShieldedAction {
@@ -125,19 +127,28 @@ fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCo
         ephemeral_key_shifted: None,
         ciphertext: [5; 52],
     };
-    let (ironwood_bundle_variant, ironwood_payloads) = if with_ironwood_payloads && count > 0 {
-        let payload_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES).unwrap();
-        (
-            1,
-            vec![IronwoodTxPayloads {
-                tx_index: 1,
-                action_count: count,
-                payload_len,
-                raw_bytes: vec![height as u8; count as usize * IRONWOOD_OPAQUE_PAYLOAD_BYTES],
-            }],
-        )
+    let ironwood_additions = if count == 0 {
+        0
+    } else if with_ironwood_payloads {
+        2
     } else {
-        (0, Vec::new())
+        count
+    };
+    let ironwood = if count == 0 {
+        None
+    } else if with_ironwood_payloads {
+        let output = CompactIronwoodOutput {
+            commitment: [3; 32],
+            ephemeral_key: [4; 32],
+            ciphertext: [5; 52],
+            opaque_payload: IronwoodOpaquePayload::filled(height as u8),
+        };
+        Some(CompactIronwoodBundle::JoinSplits(vec![CompactJoinSplit {
+            nullifiers: vec![hash(height).0, [height as u8; 32]],
+            outputs: vec![output.clone(), output],
+        }]))
+    } else {
+        CompactIronwoodBundle::legacy(vec![action; count as usize])
     };
     let transactions = if count == 0 {
         Vec::new()
@@ -147,7 +158,6 @@ fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCo
             txid: transaction::Hash(hash(height).0),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends: vec![hash(height).0],
             sapling_outputs: vec![
                 CompactSaplingOutput {
@@ -158,8 +168,7 @@ fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCo
                 count as usize
             ],
             orchard_actions: vec![action; count as usize],
-            ironwood_actions: vec![action; count as usize],
-            ironwood_bundle_variant,
+            ironwood,
         }]
     };
     ParsedCompactBlock {
@@ -170,9 +179,7 @@ fn prepared_with_payloads(height: u32, with_ironwood_payloads: bool) -> ParsedCo
         transactions,
         sapling_additions: count,
         orchard_additions: count,
-        ironwood_additions: count,
-        ironwood_payloads,
-        ironwood_payloads_complete: true,
+        ironwood_additions,
     }
 }
 
@@ -670,14 +677,9 @@ fn payload_bearing_blocks_stay_within_ingest_and_read_ahead_budgets() {
 
     let snapshot = index.snapshot(state.generation()).unwrap();
     snapshot.verify_continuity().unwrap();
-    assert_eq!(snapshot.ironwood_payloads_through().unwrap(), Some(1_106));
     for height in 0..source.count {
-        let expected = prepared_with_payloads(height, true).ironwood_payloads;
-        let actual = snapshot.ironwood_payloads(height).unwrap();
-        if expected.is_empty() {
-            assert_eq!(actual, None);
-        } else {
-            assert_eq!(actual, Some(expected));
-        }
+        let expected = prepared_with_payloads(height, true);
+        let actual: CompactBlockRecord = snapshot.block(height).unwrap();
+        assert_eq!(actual.transactions, expected.transactions);
     }
 }

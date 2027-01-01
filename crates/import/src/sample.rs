@@ -108,8 +108,13 @@ impl SamplePlan {
         for (entry, blob) in epoch.entries().iter().zip(blobs) {
             let start = entry.start_height;
             let decoder = RangeDecoder::new(blob.as_ref()).map_err(|_| Check::Decode.at(start))?;
+            let range_version = decoder.version();
             for offset in self.offsets(start) {
                 let height = start.saturating_add(offset);
+                let raw_record = decoder
+                    .record_bytes(offset as usize)
+                    .map_err(|_| Check::Decode.at(height))?
+                    .to_vec();
                 let record =
                     decoder.record(offset as usize).map_err(|_| Check::Decode.at(height))?;
                 let node = |source| EpochError::Node { height, source };
@@ -123,8 +128,12 @@ impl SamplePlan {
                     let Some(expected) = parse_block(&block)?.into_record(before) else {
                         return Ok(false);
                     };
-                    let expected = expected.encode()?;
-                    Ok(record.encode().is_ok_and(|bytes| bytes == expected))
+                    let mut expected_bytes = Vec::new();
+                    expected.encode_for_range_version(range_version, &mut expected_bytes)?;
+                    // Compare against the exact stored record bytes (not a re-encoded decoded
+                    // view) so both canonical protobuf framing and the full contiguous Ironwood
+                    // opaque payload tail are authenticated against the trusted node.
+                    Ok(raw_record == expected_bytes)
                 })
                 .join_flattened()
                 .await
@@ -277,6 +286,85 @@ mod tests {
 
         let result = sample(&records, RANGE_SIZE as usize, 7).await;
 
+        assert!(
+            matches!(
+                result,
+                Err(EpochError::Reject(Reject::Rejected {
+                    check: Check::SampledBlock,
+                    height: SHIELDED,
+                }))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mutated_joinsplit_payload_tail_rejects_at_its_height() {
+        use zakura_chain::{
+            block::{Block, Header},
+            serialization::{ZcashDeserialize as _, ZcashSerialize as _},
+            transaction::Transaction,
+        };
+        use ztreamer_chain::types::{CompactIronwoodBundle, IronwoodOpaquePayload};
+
+        // Build a synthetic block carrying a real v7 JoinSplit payment transaction at height 500.
+        let base_block =
+            Block::zcash_deserialize(shielded_block(SHIELDED).bytes.as_slice()).unwrap();
+        let js_tx = Transaction::zcash_deserialize(
+            include_bytes!("../../chain/src/parser/v7/fixtures/mixed-payment.bin").as_slice(),
+        )
+        .unwrap();
+        let mut header: Header = *base_block.header;
+        header.previous_block_hash = hash(SHIELDED - 1);
+        let v7_block = Block {
+            header: std::sync::Arc::new(header),
+            transactions: vec![base_block.transactions[0].clone(), std::sync::Arc::new(js_tx)],
+        };
+        let v7_bytes = v7_block.zcash_serialize_to_vec().unwrap();
+        let v7_raw = RawIndexBlock {
+            height: block::Height(SHIELDED),
+            hash: hash(SHIELDED),
+            ..RawIndexBlock::from_bytes(v7_bytes).unwrap()
+        };
+
+        let mut node_blocks = blocks();
+        node_blocks.insert(SHIELDED, v7_raw);
+        let mut sizes = TreeSizes::default();
+        let mut records: Vec<CompactBlockRecord> = node_blocks
+            .values()
+            .map(|blk| {
+                let rec = parse_block(blk).unwrap().into_record(sizes).unwrap();
+                sizes = rec.end_tree_sizes;
+                rec
+            })
+            .collect();
+
+        // Untampered JoinSplit block passes raw-byte sampling.
+        let good_blob = encode_range(&records).unwrap();
+        let good_entries = [ManifestEntry::from_records_and_blob(&records, &good_blob)];
+        let sampler = FakeSampler { blocks: node_blocks };
+        let plan = SamplePlan { per_range: RANGE_SIZE as usize, seed: 7 };
+        plan.sample(&Epochs::new(&good_entries).next().unwrap(), &[good_blob], &sampler)
+            .await
+            .unwrap();
+
+        // Flip 1 byte in the 1,690-byte opaque payload tail only (compact protobuf unchanged).
+        let js_tx_mut = records[SHIELDED as usize]
+            .transactions
+            .iter_mut()
+            .find(|tx| matches!(tx.ironwood, Some(CompactIronwoodBundle::JoinSplits(_))))
+            .expect("expected JoinSplit bundle");
+        let Some(CompactIronwoodBundle::JoinSplits(splits)) = &mut js_tx_mut.ironwood else {
+            unreachable!()
+        };
+        let mut payload = *splits[0].outputs[0].opaque_payload.as_bytes();
+        payload[0] ^= 0x01;
+        splits[0].outputs[0].opaque_payload = IronwoodOpaquePayload::new(payload);
+
+        let bad_blob = encode_range(&records).unwrap();
+        let bad_entries = [ManifestEntry::from_records_and_blob(&records, &bad_blob)];
+        let result =
+            plan.sample(&Epochs::new(&bad_entries).next().unwrap(), &[bad_blob], &sampler).await;
         assert!(
             matches!(
                 result,

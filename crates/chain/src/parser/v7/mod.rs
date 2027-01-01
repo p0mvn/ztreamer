@@ -22,7 +22,7 @@ mod pq_shielded;
 use crate::{
     Digest,
     types::{
-        CompactSaplingOutput, CompactShieldedAction, CompactTransaction, IronwoodTxPayloads,
+        CompactIronwoodBundle, CompactSaplingOutput, CompactShieldedAction, CompactTransaction,
         v7_compact_fee,
     },
 };
@@ -58,7 +58,7 @@ pub(crate) fn parse_v7_bundles(
     reader: &mut Reader<'_>,
     start: usize,
     compact: &mut CompactTransaction,
-) -> Result<Option<IronwoodTxPayloads>, TransactionParseError> {
+) -> Result<(), TransactionParseError> {
     let (deltas, fee_delta) = read_delta_map(reader)?;
     let effects = read_bundle_map(reader)?;
     let auths = read_bundle_map(reader)?;
@@ -93,8 +93,11 @@ pub(crate) fn parse_v7_bundles(
             }
             (BUNDLE_TYPE_IRONWOOD, BUNDLE_VARIANT_0) => {
                 require_auth(&auths, entry.bundle, entry.offset)?;
-                compact.ironwood_actions =
-                    parse_v7_orchard_effects(entry.payload, entry.offset, entry.payload_offset)?;
+                compact.ironwood = CompactIronwoodBundle::legacy(parse_v7_orchard_effects(
+                    entry.payload,
+                    entry.offset,
+                    entry.payload_offset,
+                )?);
             }
             (BUNDLE_TYPE_SAPLING | BUNDLE_TYPE_ORCHARD | BUNDLE_TYPE_IRONWOOD, _) => {
                 return Err(TransactionParseError::InvalidV7Bundle {
@@ -106,7 +109,7 @@ pub(crate) fn parse_v7_bundles(
         }
     }
 
-    Ok(None)
+    Ok(())
 }
 
 fn read_bundle_id(reader: &mut Reader<'_>) -> Result<BundleId, TransactionParseError> {

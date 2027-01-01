@@ -1,10 +1,8 @@
 //! Wire-level projection of encoded compact blocks without decoding into Prost structs.
 
+use prost::encoding::{encode_varint, encoded_len_varint, key_len};
 use tonic::Status;
-use ztreamer_chain::{
-    codec::CodecError,
-    types::{IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodTxPayloadsRef},
-};
+use ztreamer_chain::{codec::CodecError, types::IRONWOOD_OPAQUE_PAYLOAD_BYTES};
 use ztreamer_index::index::IndexError;
 use ztreamer_protocol::EncodedCompactBlock;
 
@@ -17,42 +15,47 @@ use super::{
 const BLOCK_VTX: u64 = 7;
 const BLOCK_CHAIN_METADATA: u64 = 8;
 const BLOCK_IRONWOOD_OPAQUE_PAYLOADS_INCLUDED: u64 = 9;
-const TX_INDEX: u64 = 1;
 const TX_SPENDS: u64 = 4;
 const TX_OUTPUTS: u64 = 5;
 const TX_ACTIONS: u64 = 6;
 const TX_IRONWOOD_ACTIONS: u64 = 9;
 const TX_ORCHARD_SPEND_NULLIFIERS: u64 = 12;
-const TX_IRONWOOD_SPEND_NULLIFIERS: u64 = 13;
-const TX_IRONWOOD_OPAQUE_PAYLOADS: u64 = 14;
-const TX_IRONWOOD_BUNDLE_VARIANT: u64 = 15;
+const TX_IRONWOOD_BUNDLE_VARIANT: u64 = 13;
+const TX_JOIN_SPLITS: u64 = 14;
+const RECORD_NULLIFIER: u64 = 1;
+const RECORD_OUTPUT: u64 = 2;
+const OUTPUT_PAYLOAD: u64 = 4;
 const ACTION_NULLIFIER: u64 = 1;
 const EMPTY_CHAIN_METADATA: [u8; 2] = [((BLOCK_CHAIN_METADATA as u8) << 3) | 2, 0];
 const IRONWOOD_OPAQUE_PAYLOADS_INCLUDED_TRUE: [u8; 2] =
     [(BLOCK_IRONWOOD_OPAQUE_PAYLOADS_INCLUDED as u8) << 3, 1];
 
+type PayloadChunks<'a> = std::slice::Iter<'a, [u8; IRONWOOD_OPAQUE_PAYLOAD_BYTES]>;
+
 /// Stateful wire-level projector for encoded compact blocks.
 ///
-/// Reuses one internal transaction scratch buffer across a stream of blocks so hot-path filtering
-/// and nullifier projection avoid per-transaction allocations.
+/// Reuses internal transaction and JoinSplit scratch buffers across a stream of blocks so
+/// hot-path filtering, nullifier projection, and opaque payload splicing avoid per-transaction
+/// allocations.
 #[derive(Debug)]
 pub(crate) struct WireProjector {
     pools: PoolSelection,
     nullifiers: bool,
     tx_buf: Vec<u8>,
+    record_buf: Vec<u8>,
 }
 
 impl WireProjector {
     /// Creates a wire projector for the selected pools and nullifier mode.
     pub(crate) const fn new(pools: PoolSelection, nullifiers: bool) -> Self {
-        Self { pools, nullifiers, tx_buf: Vec::new() }
+        Self { pools, nullifiers, tx_buf: Vec::new(), record_buf: Vec::new() }
     }
 
     /// Projects an encoded compact block as [`super::project_block`] does, without decoding.
     ///
-    /// Copies each kept field verbatim and skips each dropped field. For a shielded index record
-    /// encoded by Prost with `chain_metadata` present, the output bytes match the Prost encoding
-    /// of [`super::project_block`]. Does not add transparent data.
+    /// Copies each kept field verbatim and skips each dropped field. For a canonical shielded
+    /// index record with `chain_metadata` present, the output bytes match the Prost encoding of
+    /// [`super::project_block`]. Does not add transparent data.
     pub(crate) fn project_block(
         &mut self,
         block: &EncodedCompactBlock,
@@ -69,7 +72,7 @@ impl WireProjector {
     }
 
     /// Appends the wire projection of one encoded compact block `block` to `out`, reusing the
-    /// internal transaction scratch buffer.
+    /// internal scratch buffers.
     ///
     /// On error, `out` is truncated back to its length before the call.
     pub(crate) fn project_into(
@@ -106,7 +109,7 @@ impl WireProjector {
             let field = field?;
             let field_end = block.len() - fields.remaining();
             match field.number {
-                BLOCK_VTX => match self.project_transaction(field.value)? {
+                BLOCK_VTX => match self.project_transaction_inner(field.len_value()?, None)? {
                     TxProjection::Passthrough => pending_end = field_end,
                     TxProjection::Dropped => {
                         out.extend_from_slice(&block[pending_start..pending_end]);
@@ -123,6 +126,7 @@ impl WireProjector {
                     }
                 },
                 BLOCK_CHAIN_METADATA if self.nullifiers && field.bytes != EMPTY_CHAIN_METADATA => {
+                    let _ = field.len_value()?;
                     out.extend_from_slice(&block[pending_start..pending_end]);
                     out.extend_from_slice(&EMPTY_CHAIN_METADATA);
                     modified = true;
@@ -139,130 +143,96 @@ impl WireProjector {
         Ok(false)
     }
 
-    /// Projects `block` into `out` while splicing borrowed `(4, 1)` Ironwood opaque payloads into
-    /// matching variant-1 transactions and appending `ironwoodOpaquePayloadsIncluded = true` without
-    /// decoding the block into Prost structs.
+    /// Projects `block` into `out` in a single pass while splicing contiguous `1,690`-byte
+    /// `(4, 1)` Ironwood opaque payloads from `payload_tail` directly into each
+    /// `CompactIronwoodOutput.opaquePayload` and appending `ironwoodOpaquePayloadsIncluded = true`
+    /// only after exact payload exhaustion.
     ///
     /// On error, `out` is truncated back to its length before the call.
     pub(crate) fn project_into_with_ironwood_payloads(
         &mut self,
-        height: u32,
         block: &[u8],
-        payloads: &[IronwoodTxPayloadsRef<'_>],
+        payload_tail: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), Status> {
         let start_len = out.len();
-        let result = self.project_fields_with_ironwood_payloads(height, block, payloads, out);
+        let result = self.project_fields_with_ironwood_payloads(block, payload_tail, out);
         if result.is_err() {
             out.truncate(start_len);
         }
-        result
+        result.map_err(|error| Status::from(IndexError::from(error)))
     }
 
     fn project_fields_with_ironwood_payloads(
         &mut self,
-        height: u32,
         block: &[u8],
-        payloads: &[IronwoodTxPayloadsRef<'_>],
+        payload_tail: &[u8],
         out: &mut Vec<u8>,
-    ) -> Result<(), Status> {
+    ) -> Result<(), CodecError> {
         debug_assert!(!self.nullifiers, "opaque payloads are never attached on nullifier streams");
-        validate_payload_order(height, payloads)?;
-        let mut next_payload = 0usize;
+        let (chunks, remainder) = payload_tail.as_chunks::<IRONWOOD_OPAQUE_PAYLOAD_BYTES>();
+        if !remainder.is_empty() {
+            return Err(CodecError::InvalidRecord);
+        }
+        let mut payload_chunks = chunks.iter();
         for field in WireFields::new(block) {
-            let field = field.map_err(|error| Status::from(IndexError::from(error)))?;
+            let field = field?;
             match field.number {
                 BLOCK_IRONWOOD_OPAQUE_PAYLOADS_INCLUDED => {}
-                BLOCK_VTX => {
-                    let meta = inspect_tx_ironwood(field.value)
-                        .map_err(|error| Status::from(IndexError::from(error)))?;
-                    let matched = match_tx_payload(height, meta, payloads, &mut next_payload)?;
-                    match self
-                        .project_transaction_inner(field.value, matched)
-                        .map_err(|error| Status::from(IndexError::from(error)))?
-                    {
-                        TxProjection::Passthrough => out.extend_from_slice(field.bytes),
-                        TxProjection::Dropped => {}
-                        TxProjection::Projected => {
-                            WireField::write_len(BLOCK_VTX, &self.tx_buf, out);
-                        }
+                BLOCK_VTX => match self
+                    .project_transaction_inner(field.len_value()?, Some(&mut payload_chunks))?
+                {
+                    TxProjection::Passthrough => out.extend_from_slice(field.bytes),
+                    TxProjection::Dropped => {}
+                    TxProjection::Projected => {
+                        WireField::write_len(BLOCK_VTX, &self.tx_buf, out);
                     }
-                }
+                },
                 _ => out.extend_from_slice(field.bytes),
             }
         }
-        if next_payload != payloads.len() {
-            return Err(Status::internal(format!(
-                "block {height}: {} unmatched ironwood_payloads row(s)",
-                payloads.len() - next_payload
-            )));
+        // Fail closed unless every payload slot in the record tail was consumed by an output.
+        if payload_chunks.next().is_some() {
+            return Err(CodecError::InvalidRecord);
         }
         out.extend_from_slice(&IRONWOOD_OPAQUE_PAYLOADS_INCLUDED_TRUE);
         Ok(())
     }
 
-    /// Projects one encoded compact transaction. Only when a field is dropped or rewritten are
-    /// bytes written into `self.tx_buf`.
-    fn project_transaction(&mut self, transaction: &[u8]) -> Result<TxProjection, CodecError> {
-        self.project_transaction_inner(transaction, None)
-    }
-
     fn project_transaction_inner(
         &mut self,
         transaction: &[u8],
-        payload: Option<IronwoodTxPayloadsRef<'_>>,
+        mut payload_chunks: Option<&mut PayloadChunks<'_>>,
     ) -> Result<TxProjection, CodecError> {
         let mut kept_shielded = false;
         let mut modified = false;
-        let mut payloads_emitted = false;
+        let mut saw_variant_1 = false;
+        let mut saw_join_splits = false;
         let mut fields = WireFields::new(transaction);
         while let Some(field) = fields.next() {
             let field = field?;
+            let field_start = transaction.len() - fields.remaining() - field.bytes.len();
             let keep = match field.number {
                 TX_SPENDS => self.pools.sapling,
                 TX_OUTPUTS => self.pools.sapling && !self.nullifiers,
                 TX_ACTIONS | TX_ORCHARD_SPEND_NULLIFIERS => self.pools.orchard,
-                TX_IRONWOOD_ACTIONS | TX_IRONWOOD_SPEND_NULLIFIERS => self.pools.ironwood,
-                TX_IRONWOOD_OPAQUE_PAYLOADS => {
-                    let field_start = transaction.len() - fields.remaining() - field.bytes.len();
-                    if !modified {
-                        self.tx_buf.clear();
-                        self.tx_buf.extend_from_slice(&transaction[..field_start]);
-                        modified = true;
-                    }
-                    continue;
+                TX_IRONWOOD_ACTIONS => self.pools.ironwood,
+                TX_JOIN_SPLITS => {
+                    saw_join_splits = true;
+                    self.pools.ironwood || payload_chunks.is_some()
                 }
                 TX_IRONWOOD_BUNDLE_VARIANT => {
-                    let field_start = transaction.len() - fields.remaining() - field.bytes.len();
-                    // Emit field 14 immediately before field 15 so the wire encoding matches
-                    // Prost's ascending field-number order byte-for-byte.
-                    if let Some(entry) = payload
-                        && !payloads_emitted
-                    {
-                        if !modified {
-                            self.tx_buf.clear();
-                            self.tx_buf.extend_from_slice(&transaction[..field_start]);
-                            modified = true;
-                        }
-                        for chunk in entry.raw_bytes.as_chunks::<IRONWOOD_OPAQUE_PAYLOAD_BYTES>().0
-                        {
-                            WireField::write_len(
-                                TX_IRONWOOD_OPAQUE_PAYLOADS,
-                                chunk,
-                                &mut self.tx_buf,
-                            );
-                        }
-                        kept_shielded = true;
-                        payloads_emitted = true;
+                    let variant = field.varint_value()?;
+                    if variant > 1 {
+                        return Err(CodecError::InvalidRecord);
                     }
-                    let keep_variant = !self.nullifiers
-                        && (self.pools.ironwood || self.pools.ironwood_opaque_payloads);
+                    if variant == 1 {
+                        saw_variant_1 = true;
+                    }
+                    let keep_variant =
+                        variant == 1 && (self.pools.ironwood || payload_chunks.is_some());
                     if !keep_variant {
-                        if !modified {
-                            self.tx_buf.clear();
-                            self.tx_buf.extend_from_slice(&transaction[..field_start]);
-                            modified = true;
-                        }
+                        ensure_tx_buf(&mut self.tx_buf, &mut modified, transaction, field_start);
                     } else if modified {
                         self.tx_buf.extend_from_slice(field.bytes);
                     }
@@ -275,47 +245,44 @@ impl WireProjector {
                     continue;
                 }
             };
-            let field_start = transaction.len() - fields.remaining() - field.bytes.len();
             if !keep {
-                if !modified {
-                    self.tx_buf.clear();
-                    self.tx_buf.extend_from_slice(&transaction[..field_start]);
-                    modified = true;
-                }
+                ensure_tx_buf(&mut self.tx_buf, &mut modified, transaction, field_start);
                 continue;
             }
             kept_shielded = true;
-            if !self.nullifiers
-                || matches!(
-                    field.number,
-                    TX_SPENDS | TX_ORCHARD_SPEND_NULLIFIERS | TX_IRONWOOD_SPEND_NULLIFIERS
-                )
+            if !(self.nullifiers || (field.number == TX_JOIN_SPLITS && payload_chunks.is_some()))
+                || matches!(field.number, TX_SPENDS | TX_ORCHARD_SPEND_NULLIFIERS)
             {
                 if modified {
                     self.tx_buf.extend_from_slice(field.bytes);
                 }
                 continue;
             }
-            let nullifier = extract_action_nullifier(field.value)?;
-            if !modified {
-                self.tx_buf.clear();
-                self.tx_buf.extend_from_slice(&transaction[..field_start]);
-                modified = true;
+
+            ensure_tx_buf(&mut self.tx_buf, &mut modified, transaction, field_start);
+            let value = field.len_value()?;
+            if field.number == TX_JOIN_SPLITS {
+                rewrite_join_split(
+                    value,
+                    self.pools.ironwood,
+                    self.nullifiers,
+                    payload_chunks.as_deref_mut(),
+                    &mut self.record_buf,
+                )?;
+                WireField::write_len(TX_JOIN_SPLITS, &self.record_buf, &mut self.tx_buf);
+            } else {
+                WireField::write_len(
+                    field.number,
+                    extract_action_nullifier(value)?,
+                    &mut self.tx_buf,
+                );
             }
-            WireField::write_len(field.number, nullifier, &mut self.tx_buf);
         }
-        if let Some(entry) = payload
-            && !payloads_emitted
-        {
-            if !modified {
-                self.tx_buf.clear();
-                self.tx_buf.extend_from_slice(transaction);
-                modified = true;
-            }
-            for chunk in entry.raw_bytes.as_chunks::<IRONWOOD_OPAQUE_PAYLOAD_BYTES>().0 {
-                WireField::write_len(TX_IRONWOOD_OPAQUE_PAYLOADS, chunk, &mut self.tx_buf);
-            }
-            kept_shielded = true;
+        // Non-payload modes rely on stored blocks already passing canonical validation at ingest/
+        // import; payload-splicing mode re-verifies variant/JoinSplit equivalence before consuming
+        // tail chunks.
+        if payload_chunks.is_some() && saw_variant_1 != saw_join_splits {
+            return Err(CodecError::InvalidRecord);
         }
         // As in `project_block`, a nullifier projection keeps each transaction.
         if !kept_shielded && !self.nullifiers {
@@ -334,101 +301,73 @@ enum TxProjection {
     Projected,
 }
 
-#[derive(Clone, Copy)]
-struct TxIronwoodMeta {
-    tx_index: u64,
-    ironwood_actions: usize,
-    bundle_variant: u32,
-}
-
-fn validate_payload_order(
-    height: u32,
-    payloads: &[IronwoodTxPayloadsRef<'_>],
-) -> Result<(), Status> {
-    let mut prev_index: Option<u64> = None;
-    for entry in payloads {
-        if prev_index.is_some_and(|prev| entry.tx_index <= prev) {
-            return Err(Status::internal(format!(
-                "block {height}: ironwood_payloads tx_index {} is not strictly increasing",
-                entry.tx_index
-            )));
-        }
-        prev_index = Some(entry.tx_index);
+fn ensure_tx_buf(
+    tx_buf: &mut Vec<u8>,
+    modified: &mut bool,
+    transaction: &[u8],
+    field_start: usize,
+) {
+    if !*modified {
+        tx_buf.clear();
+        tx_buf.extend_from_slice(&transaction[..field_start]);
+        *modified = true;
     }
-    Ok(())
 }
 
-fn inspect_tx_ironwood(transaction: &[u8]) -> Result<TxIronwoodMeta, CodecError> {
-    let mut tx_index = 0u64;
-    let mut ironwood_actions = 0usize;
-    let mut bundle_variant = 0u32;
-    for field in WireFields::new(transaction) {
-        let field = field?;
-        match field.number {
-            TX_INDEX => tx_index = field.varint_value()?,
-            TX_IRONWOOD_ACTIONS => ironwood_actions += 1,
-            TX_IRONWOOD_BUNDLE_VARIANT => {
-                bundle_variant =
-                    u32::try_from(field.varint_value()?).map_err(|_| CodecError::InvalidRecord)?;
+fn rewrite_join_split(
+    record: &[u8],
+    keep_ironwood: bool,
+    nullifiers: bool,
+    mut payload_chunks: Option<&mut PayloadChunks<'_>>,
+    record_buf: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    record_buf.clear();
+    for part in WireFields::new(record) {
+        let part = part?;
+        match part.number {
+            RECORD_NULLIFIER if keep_ironwood => {
+                let _ = part.len_value()?;
+                record_buf.extend_from_slice(part.bytes);
+            }
+            RECORD_OUTPUT if !nullifiers => {
+                let compact = if keep_ironwood { part.len_value()? } else { &[] };
+                let payload = payload_chunks
+                    .as_deref_mut()
+                    .and_then(Iterator::next)
+                    .ok_or(CodecError::InvalidRecord)?;
+                write_output(compact, payload, record_buf);
             }
             _ => {}
         }
     }
-    Ok(TxIronwoodMeta { tx_index, ironwood_actions, bundle_variant })
+    Ok(())
 }
 
-fn match_tx_payload<'a>(
-    height: u32,
-    meta: TxIronwoodMeta,
-    payloads: &[IronwoodTxPayloadsRef<'a>],
-    next_payload: &mut usize,
-) -> Result<Option<IronwoodTxPayloadsRef<'a>>, Status> {
-    let entry =
-        payloads.get(*next_payload).copied().filter(|entry| entry.tx_index == meta.tx_index);
-    if meta.bundle_variant == 1 {
-        let entry = entry.ok_or_else(|| {
-            Status::internal(format!(
-                "block {height} tx {}: missing ironwood_payloads row for variant-1 bundle",
-                meta.tx_index
-            ))
-        })?;
-        if entry.action_count as usize != meta.ironwood_actions {
-            return Err(Status::internal(format!(
-                "block {height} tx {}: ironwood payload action_count {} != ironwoodActions len {}",
-                meta.tx_index, entry.action_count, meta.ironwood_actions
-            )));
-        }
-        let len = usize::from(entry.payload_len);
-        let expected_len = (entry.action_count as usize).checked_mul(len);
-        if len != IRONWOOD_OPAQUE_PAYLOAD_BYTES
-            || entry.action_count == 0
-            || expected_len != Some(entry.raw_bytes.len())
-        {
-            return Err(Status::internal(format!(
-                "block {height} tx {}: corrupt ironwood payload entry",
-                meta.tx_index
-            )));
-        }
-        *next_payload += 1;
-        return Ok(Some(entry));
-    }
-    if entry.is_some() {
-        return Err(Status::internal(format!(
-            "block {height} tx {}: unexpected ironwood_payloads row for variant {}",
-            meta.tx_index, meta.bundle_variant
-        )));
-    }
-    Ok(None)
+/// Appends one `CompactIronwoodOutput` carrying its selected compact fields followed by its
+/// `1,690`-byte `opaquePayload` field.
+fn write_output(compact: &[u8], payload: &[u8], out: &mut Vec<u8>) {
+    let len = compact.len()
+        + key_len(OUTPUT_PAYLOAD as u32)
+        + encoded_len_varint(payload.len() as u64)
+        + payload.len();
+    encode_varint((RECORD_OUTPUT << 3) | 2, out);
+    encode_varint(len as u64, out);
+    out.extend_from_slice(compact);
+    WireField::write_len(OUTPUT_PAYLOAD, payload, out);
 }
 
-/// Extracts the encoded `nullifier` field (tag + length + bytes) from one Orchard or Ironwood
-/// action without allocating. If the singular field appears more than once on the wire, the last
-/// occurrence wins, matching Prost decoding semantics.
+/// Extracts the encoded `nullifier` field (tag + length + bytes) from one Orchard or legacy
+/// Ironwood action without allocating. If the singular field appears more than once on the wire,
+/// the last occurrence wins, matching Prost decoding semantics.
 fn extract_action_nullifier(action: &[u8]) -> Result<&[u8], CodecError> {
     let mut nullifier: &[u8] = &[];
     for field in WireFields::new(action) {
         let field = field?;
         if field.number == ACTION_NULLIFIER {
+            let value = field.len_value()?;
+            if value.len() != 32 {
+                return Err(CodecError::InvalidRecord);
+            }
             nullifier = field.bytes;
         }
     }

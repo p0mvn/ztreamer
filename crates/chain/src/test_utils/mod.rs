@@ -71,8 +71,6 @@ pub fn parsed(record: CompactBlockRecord) -> ParsedCompactBlock {
         orchard_additions: additions.orchard,
         ironwood_additions: additions.ironwood,
         transactions: record.transactions,
-        ironwood_payloads: Vec::new(),
-        ironwood_payloads_complete: true,
     }
 }
 
@@ -113,12 +111,27 @@ pub fn encode_with_unshielded_transaction(record: &CompactBlockRecord) -> Vec<u8
     let mut block = record.to_proto();
     block.vtx.push(ztreamer_protocol::proto::CompactTx { txid: vec![7; 32], ..Default::default() });
     let payload = block.encode_to_vec();
+    let payload_count: u32 = record
+        .transactions
+        .iter()
+        .map(|tx| tx.ironwood_join_split_output_count())
+        .sum::<usize>()
+        .try_into()
+        .expect("test payload count fits in u32");
     let mut bytes = vec![BLOCK_FORMAT_VERSION];
     bytes.extend_from_slice(&record.height.to_be_bytes());
     bytes.extend_from_slice(&record.hash.0);
     bytes.extend_from_slice(&record.previous_hash.0);
     bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&payload_count.to_be_bytes());
     bytes.extend_from_slice(&payload);
+    for tx in &record.transactions {
+        for split in tx.ironwood_join_splits() {
+            for output in &split.outputs {
+                bytes.extend_from_slice(output.opaque_payload.as_bytes());
+            }
+        }
+    }
     CompactBlockRecord::decode(&bytes).expect("the record decodes");
     bytes
 }

@@ -7,7 +7,7 @@
 //!   "sealed_through": 1785999,
 //!   "manifest_version": 1,
 //!   "entries": [{
-//!     "range_version": 1,
+//!     "range_version": 3,
 //!     "start_height": 1785000, "end_height": 1785999,
 //!     "end_hash": "<32 bytes hex, display order>",
 //!     "end_tree_sizes": { "sapling": 61231877, "orchard": 0, "ironwood": 0 },

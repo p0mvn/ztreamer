@@ -33,10 +33,7 @@ use zakura_chain::{
     block,
     subtree::{NoteCommitmentSubtreeIndex, TRACKED_SUBTREE_HEIGHT},
 };
-use ztreamer_chain::codec::{
-    CodecError, CompactBlockRecord, RANGE_FORMAT_VERSION, RANGE_SIZE, TreeSizes,
-    decode_range_record,
-};
+use ztreamer_chain::codec::{CodecError, CompactBlockRecord, RANGE_SIZE, RangeDecoder, TreeSizes};
 use ztreamer_index::index::{
     Index, IndexError, IndexSnapshot,
     range_meta::{Attested, NodeId, RangeMeta, VerifyState},
@@ -235,7 +232,7 @@ impl RangeMetaFiller {
         let trees = self.backend.tree_state(end.hash).await?;
         let subtree_roots = self.subtree_roots(&read).await?;
         let entry = ManifestEntry {
-            range_version: RANGE_FORMAT_VERSION,
+            range_version: read.range_version,
             start_height: start,
             end_height: end.height,
             end_hash: end.hash,
@@ -377,6 +374,7 @@ struct SlotRow {
 /// What the index gives for the row of one range. The last record, predecessor check, and digest
 /// come from the same snapshot.
 struct RangeRead {
+    range_version: u8,
     start: u32,
     /// The tree sizes before the first block of the range.
     start_tree_sizes: TreeSizes,
@@ -393,7 +391,9 @@ impl RangeRead {
     ) -> Result<Self, FillError> {
         let snapshot = index.latest()?;
         let blob = snapshot.sealed_range(start)?.ok_or(FillError::Replaced { start })?;
-        let last = decode_range_record(&blob, RANGE_SIZE as usize - 1)?;
+        let decoder = RangeDecoder::new(&blob)?;
+        let range_version = decoder.version();
+        let last = decoder.record(RANGE_SIZE as usize - 1)?;
         let start_tree_sizes = match start.checked_sub(1) {
             Some(previous_height) => {
                 // If a deep reorg replaced any range below `start` after `Slot::scan`, its
@@ -411,6 +411,7 @@ impl RangeRead {
             None => TreeSizes::default(),
         };
         Ok(Self {
+            range_version,
             start,
             start_tree_sizes,
             last,

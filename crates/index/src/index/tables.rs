@@ -1,4 +1,4 @@
-//! The index's ten LMDB tables, and the block lookup that spans them.
+//! The index's nine LMDB tables, and the block lookup that spans them.
 //!
 //! Each table has a newtype that knows its key and value types. The newtypes do not enforce the
 //! rules between the tables. [`IndexWriter`](super::writer::IndexWriter) does that. The docs of
@@ -19,12 +19,8 @@ use super::{
     range_meta::RangeMetaTable,
     tree_tables::{TreeLows, TreeNodes},
 };
-use ztreamer_chain::{
-    codec::{
-        CodecError, CompactBlockRecord, EncodedBlockRef, RangeDecoder, StoredBlock, TreeSizes,
-        decode_ironwood_payloads, encode_ironwood_payloads,
-    },
-    types::IronwoodTxPayloads,
+use ztreamer_chain::codec::{
+    CodecError, CompactBlockRecord, EncodedBlockRef, RangeDecoder, StoredBlock, TreeSizes,
 };
 
 type HeightDb = Database<U32<BigEndian>, Bytes>;
@@ -36,7 +32,7 @@ pub(crate) const fn range_start(height: u32) -> u32 {
     height - height % RANGE_SIZE
 }
 
-/// Handles to the ten databases of one LMDB environment.
+/// Handles to the nine databases of one LMDB environment.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tables {
     pub(crate) metadata: Metadata,
@@ -48,15 +44,14 @@ pub(crate) struct Tables {
     pub(crate) tree_lows: TreeLows,
     pub(crate) recovery_checkpoints: RecoveryCheckpoints,
     pub(crate) recovery_sections: RecoverySections,
-    pub(crate) ironwood_payloads: IronwoodPayloads,
 }
 
 impl Tables {
     /// The number of named databases.
-    pub(crate) const COUNT: u32 = 10;
+    pub(crate) const COUNT: u32 = 9;
 
-    /// Opens the ten named databases, and creates the ones that do not exist. An index from
-    /// before the tree, recovery, or Ironwood payload tables gets them empty.
+    /// Opens the nine named databases, and creates the ones that do not exist. An index from
+    /// before the tree or recovery tables gets them empty.
     pub(crate) fn open(env: &Env, txn: &mut RwTxn<'_>) -> Result<Self, IndexError> {
         Ok(Self {
             metadata: Metadata::new(env.create_database(txn, Some("metadata"))?),
@@ -71,9 +66,6 @@ impl Tables {
             ),
             recovery_sections: RecoverySections::new(
                 env.create_database(txn, Some("recovery_sections"))?,
-            ),
-            ironwood_payloads: IronwoodPayloads(
-                env.create_database(txn, Some("ironwood_payloads"))?,
             ),
         })
     }
@@ -336,6 +328,7 @@ impl<'txn> SealedRange<'txn> {
     /// only. Thus this method decodes each record, in height order. Each record must:
     ///
     /// - obey the rules of [`CompactBlockRecord::encode`],
+    /// - match [`CompactBlockRecord::encode_into`] byte-for-byte (canonical wire encoding),
     /// - have the height that its position gives,
     /// - link to the block below it,
     /// - have tree sizes that are not smaller than the tree sizes of the block below it.
@@ -354,11 +347,29 @@ impl<'txn> SealedRange<'txn> {
         mut visit: impl FnMut(&CompactBlockRecord) -> Result<(), E>,
     ) -> Result<RangeChain, RangeCheckError<E>> {
         let mut ids = Vec::with_capacity(RANGE_SIZE as usize);
+        let mut canonical = Vec::new();
         let (mut below, mut first, mut last) = (parent, None, None);
         for height in self.start()..=self.end() {
+            let offset = (height - self.start()) as usize;
+            let raw = self
+                .decoder
+                .record_bytes(offset)
+                .map_err(|source| RangeCheckError::Record { height, source })?;
+            let range_version = self.decoder.version();
             let record: CompactBlockRecord = self
                 .read(height)
-                .and_then(|record: CompactBlockRecord| record.check().map(|()| record))
+                .and_then(|record: CompactBlockRecord| {
+                    // Verify that the stored wire bytes match canonical encoding byte-for-byte
+                    // for this range's format version (which also runs `record.check()`) so
+                    // noncanonical/retired fields cannot bypass decoded checks and leak through
+                    // zero-decode serving.
+                    canonical.clear();
+                    record.encode_for_range_version(range_version, &mut canonical)?;
+                    if canonical.as_slice() != raw {
+                        return Err(CodecError::InvalidRecord);
+                    }
+                    Ok(record)
+                })
                 .map_err(|source| RangeCheckError::Record { height, source })?;
             visit(&record).map_err(RangeCheckError::Visit)?;
             if record.height != height
@@ -378,7 +389,7 @@ impl<'txn> SealedRange<'txn> {
             last = Some(record);
         }
         let (first, last) = first.zip(last).expect("a range holds RANGE_SIZE records");
-        Ok(RangeChain { ids, first, last })
+        Ok(RangeChain { range_version: self.decoder.version(), ids, first, last })
     }
 }
 
@@ -391,9 +402,10 @@ pub(crate) struct FirstLink {
     pub(crate) tree_sizes: TreeSizes,
 }
 
-/// The result of [`SealedRange::check_chain_with`]: the id of each block in height order, the
-/// link of the first record, and the last record.
+/// The result of [`SealedRange::check_chain_with`]: the range format version, the id of each block
+/// in height order, the link of the first record, and the last record.
 pub(crate) struct RangeChain {
+    pub(crate) range_version: u8,
     pub(crate) ids: Vec<BlockId>,
     pub(crate) first: FirstLink,
     pub(crate) last: CompactBlockRecord,
@@ -432,21 +444,21 @@ impl HeightTable<Mutable> {
         heights.into_iter().try_for_each(|height| self.delete(txn, height).map(drop))
     }
 
-    /// Reads the rows of `heights` for a seal of the range at `start`. A row holds the same
-    /// record bytes that a range holds, so this copies the bytes and does not encode them
-    /// again. It decodes and checks each row once, with the same rules as
-    /// [`CompactBlockRecord::encode`], so that a damaged row does not go into a sealed range.
-    pub(crate) fn read_checked(
+    /// Borrows the rows of `heights` from LMDB for sealing the range at `start` without copying
+    /// their bytes into intermediate buffers. It decodes and checks each row once, with the same
+    /// rules as [`CompactBlockRecord::encode`], so that a damaged row does not go into a sealed
+    /// range.
+    pub(crate) fn read_checked_slices<'txn>(
         &self,
-        txn: &RoTxn<'_>,
+        txn: &'txn RoTxn<'_>,
         heights: std::ops::Range<u32>,
         start: u32,
-    ) -> Result<Vec<Vec<u8>>, IndexError> {
+    ) -> Result<Vec<&'txn [u8]>, IndexError> {
         heights
             .map(|height| {
                 let bytes = self.get(txn, height)?.ok_or(IndexError::IncompleteRange { start })?;
                 CompactBlockRecord::decode(bytes)?.check()?;
-                Ok(bytes.to_vec())
+                Ok(bytes)
             })
             .collect()
     }
@@ -504,65 +516,6 @@ impl HashIndex {
         if self.get(txn, &record.hash)? != Some(record.height) {
             return Err(IndexError::HashIndex { height: record.height });
         }
-        Ok(())
-    }
-}
-
-/// Uncompressed opaque payloads of v7 `(4, 1)` Ironwood transactions, keyed by block height.
-///
-/// - Key: the block height, `u32` big-endian.
-/// - Value: uncompressed [`encode_ironwood_payloads`] output.
-///
-/// Only blocks containing at least one `(4, 1)` Ironwood transaction have a row. Pre-NU9 and
-/// variant-0 blocks occupy 0 bytes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct IronwoodPayloads(HeightDb);
-
-impl IronwoodPayloads {
-    pub(crate) fn get_raw<'txn>(
-        &self,
-        txn: &'txn RoTxn<'txn>,
-        height: u32,
-    ) -> Result<Option<&'txn [u8]>, IndexError> {
-        Ok(self.0.get(txn, &height)?)
-    }
-
-    pub(crate) fn get(
-        &self,
-        txn: &RoTxn<'_>,
-        height: u32,
-    ) -> Result<Option<Vec<IronwoodTxPayloads>>, IndexError> {
-        self.0.get(txn, &height)?.map(decode_ironwood_payloads).transpose().map_err(Into::into)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self, txn: &RoTxn<'_>) -> Result<u64, IndexError> {
-        Ok(self.0.len(txn)?)
-    }
-
-    pub(crate) fn put(
-        &self,
-        txn: &mut RwTxn<'_>,
-        height: u32,
-        entries: &[IronwoodTxPayloads],
-    ) -> Result<(), IndexError> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let encoded = encode_ironwood_payloads(entries)?;
-        Ok(self.0.put(txn, &height, encoded.as_slice())?)
-    }
-
-    /// Deletes every row with key strictly greater than `ancestor`.
-    pub(crate) fn delete_above(
-        &self,
-        txn: &mut RwTxn<'_>,
-        ancestor: u32,
-    ) -> Result<(), IndexError> {
-        let Some(start) = ancestor.checked_add(1) else {
-            return Ok(());
-        };
-        self.0.delete_range(txn, &(start..))?;
         Ok(())
     }
 }

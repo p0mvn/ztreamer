@@ -171,7 +171,7 @@ async fn export_info_describes_the_index() {
         ExportInfo {
             network: "Mainnet".to_owned(),
             genesis_hash: Network::Mainnet.genesis_hash().0.to_vec(),
-            manifest_version: 1,
+            manifest_version: MANIFEST_VERSION,
             sealed_through: Some(4_999),
             filled_through: Some(2_999),
         }

@@ -3,7 +3,10 @@ use zakura_chain::transaction;
 
 use crate::epk_shift;
 use crate::test_utils::hash;
-use crate::types::{CompactSaplingOutput, CompactShieldedAction};
+use crate::types::{
+    CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit, CompactSaplingOutput,
+    CompactShieldedAction, IronwoodOpaquePayload,
+};
 
 /// Each row: the operation, its two operands and the expected result.
 #[test]
@@ -42,12 +45,10 @@ fn rejects_transactions_without_shielded_data() {
             txid: transaction::Hash([0; 32]),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends: vec![],
             sapling_outputs: vec![],
             orchard_actions: vec![],
-            ironwood_actions: vec![],
-            ironwood_bundle_variant: 0,
+            ironwood: None,
         }],
     };
     assert_eq!(record.encode(), Err(CodecError::InvalidRecord));
@@ -62,7 +63,6 @@ fn size_bound_covers_header_extremes_and_large_single_pool_transactions() {
                 txid: transaction::Hash([0; 32]),
                 fee: u32::MAX,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
                 sapling_spends: if pool == 0 { vec![[0; 32]; count] } else { vec![] },
                 sapling_outputs: if pool == 1 {
                     vec![
@@ -77,8 +77,11 @@ fn size_bound_covers_header_extremes_and_large_single_pool_transactions() {
                     vec![]
                 },
                 orchard_actions: if pool == 2 { vec![action(0); count] } else { vec![] },
-                ironwood_actions: if pool == 3 { vec![action(0); count] } else { vec![] },
-                ironwood_bundle_variant: 0,
+                ironwood: CompactIronwoodBundle::legacy(if pool == 3 {
+                    vec![action(0); count]
+                } else {
+                    vec![]
+                }),
             };
             let record = CompactBlockRecord {
                 height: u32::MAX,
@@ -109,7 +112,6 @@ fn block_and_range_round_trip() {
         txid: transaction::Hash([3; 32]),
         fee: 20_000,
         orchard_spend_nullifiers: vec![[10; 32], [11; 32]],
-        ironwood_spend_nullifiers: vec![[12; 32]],
         sapling_spends: vec![[4; 32]],
         sapling_outputs: vec![CompactSaplingOutput {
             cmu: [5; 32],
@@ -117,8 +119,7 @@ fn block_and_range_round_trip() {
             ciphertext: [7; 52],
         }],
         orchard_actions: vec![action(8)],
-        ironwood_actions: vec![action(9)],
-        ironwood_bundle_variant: 0,
+        ironwood: CompactIronwoodBundle::legacy(vec![action(9)]),
     };
     let first = CompactBlockRecord {
         height: 0,
@@ -151,7 +152,10 @@ fn block_and_range_round_trip() {
         CompactBlockRecord::decode(&[encoded_first, vec![0]].concat()),
         Err(CodecError::InvalidRecord)
     );
-    assert_eq!(CompactBlockRecord::decode(&vec![0; MAX_RECORD_BYTES + 1]), Err(CodecError::Length));
+    assert_eq!(
+        CompactBlockRecord::decode(&vec![0; MAX_INGEST_BLOCK_BYTES + 1]),
+        Err(CodecError::Length)
+    );
     assert_eq!(CompactBlockRecord::decode(&[0xff; 81]), Err(CodecError::InvalidRecord));
 
     let mut records = vec![first];
@@ -217,33 +221,67 @@ fn shifted_keys_round_trip_and_other_lengths_are_refused() {
             txid: transaction::Hash([3; 32]),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends: Vec::new(),
             sapling_outputs: Vec::new(),
             orchard_actions: vec![CompactShieldedAction {
                 ephemeral_key_shifted: Some([2; 32]),
                 ..action(8)
             }],
-            ironwood_actions: vec![CompactShieldedAction {
+            ironwood: CompactIronwoodBundle::legacy(vec![CompactShieldedAction {
                 ephemeral_key_shifted: None,
                 ..action(9)
-            }],
-            ironwood_bundle_variant: 0,
+            }]),
         }],
         end_tree_sizes: TreeSizes { sapling: 0, orchard: 1, ironwood: 1 },
     };
-    let encoded = record.encode().unwrap();
-    assert_eq!(encoded[0], if epk_shift::ENABLED { 2 } else { 1 });
-    assert_eq!(CompactBlockRecord::decode(&encoded).unwrap(), record);
 
-    for len in [1, 31, 33] {
+    let build_raw_with_shift = |len: usize| {
         let mut block = record.to_proto();
         block.vtx[0].actions[0].ephemeral_key_shifted = vec![2; len];
         let payload = block.encode_to_vec();
-        let mut bytes = encoded[..PROTOBUF_ENVELOPE_BYTES - size_of::<u32>()].to_vec();
+        let mut bytes = Vec::with_capacity(PROTOBUF_ENVELOPE_BYTES + payload.len());
+        bytes.push(BLOCK_FORMAT_VERSION);
+        bytes.extend_from_slice(&record.height.to_be_bytes());
+        bytes.extend_from_slice(&record.hash.0);
+        bytes.extend_from_slice(&record.previous_hash.0);
         bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
         bytes.extend_from_slice(&payload);
-        assert_eq!(CompactBlockRecord::decode(&bytes), Err(CodecError::InvalidRecord), "{len}");
+        bytes
+    };
+
+    if epk_shift::ENABLED {
+        let encoded = record.encode().unwrap();
+        assert_eq!(encoded[0], 6);
+        assert_eq!(CompactBlockRecord::decode(&encoded).unwrap(), record);
+        for len in [1, 31, 33] {
+            assert_eq!(
+                CompactBlockRecord::decode(&build_raw_with_shift(len)),
+                Err(CodecError::InvalidRecord),
+                "{len}"
+            );
+        }
+    } else {
+        // Plain builds reject shifted keys on both encode and decode, for Orchard and legacy
+        // Ironwood actions alike.
+        assert_eq!(record.encode(), Err(CodecError::InvalidRecord));
+        assert_eq!(
+            CompactBlockRecord::decode(&build_raw_with_shift(32)),
+            Err(CodecError::InvalidRecord)
+        );
+        let legacy_iw_shifted = CompactBlockRecord {
+            transactions: vec![CompactTransaction {
+                orchard_actions: Vec::new(),
+                ironwood: CompactIronwoodBundle::legacy(vec![CompactShieldedAction {
+                    ephemeral_key_shifted: Some([4; 32]),
+                    ..action(9)
+                }]),
+                ..record.transactions[0].clone()
+            }],
+            end_tree_sizes: TreeSizes { sapling: 0, orchard: 0, ironwood: 1 },
+            ..record.clone()
+        };
+        assert_eq!(legacy_iw_shifted.encode(), Err(CodecError::InvalidRecord));
     }
 }
 
@@ -267,7 +305,6 @@ fn record_tree_meta_decodes_header_time_and_tree_sizes_without_transactions() {
             txid: transaction::Hash([7; 32]),
             fee: 10_000,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends: vec![[1; 32]],
             sapling_outputs: vec![CompactSaplingOutput {
                 cmu: [2; 32],
@@ -275,8 +312,7 @@ fn record_tree_meta_decodes_header_time_and_tree_sizes_without_transactions() {
                 ciphertext: [4; 52],
             }],
             orchard_actions: vec![action(5)],
-            ironwood_actions: vec![],
-            ironwood_bundle_variant: 0,
+            ironwood: None,
         }],
         end_tree_sizes: TreeSizes { sapling: 101, orchard: 202, ironwood: 3 },
     };
@@ -292,8 +328,9 @@ fn record_tree_meta_decodes_header_time_and_tree_sizes_without_transactions() {
     let mut proto_block = record.to_proto();
     proto_block.chain_metadata = None;
     let payload = proto_block.encode_to_vec();
-    let mut missing_meta = encoded[..PROTOBUF_ENVELOPE_BYTES - size_of::<u32>()].to_vec();
+    let mut missing_meta = encoded[..PROTOBUF_ENVELOPE_BYTES - 2 * size_of::<u32>()].to_vec();
     missing_meta.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    missing_meta.extend_from_slice(&0u32.to_be_bytes());
     missing_meta.extend_from_slice(&payload);
     assert_eq!(RecordTreeMeta::decode(&missing_meta), Err(CodecError::InvalidRecord));
 
@@ -319,8 +356,13 @@ fn action(byte: u8) -> CompactShieldedAction {
 fn assert_wire_matches_proto(record: &CompactBlockRecord, label: &str) {
     let expected = record.to_proto().encode_to_vec();
     let encoded = record.encode().unwrap();
-    let (_, _, _, payload) = protobuf_envelope(&encoded).unwrap();
-    assert_eq!(payload, expected.as_slice(), "{label}: encode_into payload mismatch");
+    let env = protobuf_envelope(&encoded).unwrap();
+    assert_eq!(env.payload, expected.as_slice(), "{label}: encode_into payload mismatch");
+    assert_eq!(
+        env.ironwood_payloads.len(),
+        record.ironwood_payload_count() * IRONWOOD_OPAQUE_PAYLOAD_BYTES,
+        "{label}: payload tail length mismatch"
+    );
     assert_eq!(CompactBlockRecord::decode(&encoded).unwrap(), *record, "{label}: round-trip");
 
     let encoded_block = EncodedBlockRecord::from_record(record);
@@ -366,10 +408,14 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
     }
 
     // Individual pool shapes, coinbase (index=0, fee=0), max varints, shifted & unshifted keys.
-    let shifted_zero =
-        CompactShieldedAction { ephemeral_key_shifted: Some([0; 32]), ..action(0x33) };
-    let shifted_nonzero =
-        CompactShieldedAction { ephemeral_key_shifted: Some([0x77; 32]), ..action(0x44) };
+    let shifted_zero = CompactShieldedAction {
+        ephemeral_key_shifted: epk_shift::ENABLED.then_some([0; 32]),
+        ..action(0x33)
+    };
+    let shifted_nonzero = CompactShieldedAction {
+        ephemeral_key_shifted: epk_shift::ENABLED.then_some([0x77; 32]),
+        ..action(0x44)
+    };
     let unshifted = CompactShieldedAction { ephemeral_key_shifted: None, ..action(0x55) };
     let sapling_output =
         CompactSaplingOutput { cmu: [0x10; 32], ephemeral_key: [0x20; 32], ciphertext: [0x30; 52] };
@@ -382,12 +428,10 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([0; 32]),
                 fee: 0,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
                 sapling_spends: vec![[0xaa; 32]],
                 sapling_outputs: Vec::new(),
                 orchard_actions: Vec::new(),
-                ironwood_actions: Vec::new(),
-                ironwood_bundle_variant: 0,
+                ironwood: None,
             },
         ),
         (
@@ -397,12 +441,10 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([1; 32]),
                 fee: 127,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
                 sapling_spends: Vec::new(),
                 sapling_outputs: vec![sapling_output; 3],
                 orchard_actions: Vec::new(),
-                ironwood_actions: Vec::new(),
-                ironwood_bundle_variant: 0,
+                ironwood: None,
             },
         ),
         (
@@ -412,12 +454,10 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([2; 32]),
                 fee: 128,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
                 sapling_spends: Vec::new(),
                 sapling_outputs: Vec::new(),
                 orchard_actions: vec![unshifted, shifted_zero, shifted_nonzero],
-                ironwood_actions: Vec::new(),
-                ironwood_bundle_variant: 0,
+                ironwood: None,
             },
         ),
         (
@@ -427,12 +467,14 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([3; 32]),
                 fee: u32::MAX,
                 orchard_spend_nullifiers: vec![[10; 32], [11; 32]],
-                ironwood_spend_nullifiers: vec![[12; 32]],
                 sapling_spends: Vec::new(),
                 sapling_outputs: Vec::new(),
                 orchard_actions: Vec::new(),
-                ironwood_actions: vec![shifted_nonzero, unshifted, shifted_zero],
-                ironwood_bundle_variant: 0,
+                ironwood: CompactIronwoodBundle::legacy(vec![
+                    shifted_nonzero,
+                    unshifted,
+                    shifted_zero,
+                ]),
             },
         ),
         (
@@ -442,13 +484,29 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([4; 32]),
                 fee: 10_000,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
                 sapling_spends: vec![[1; 32], [2; 32]],
                 sapling_outputs: vec![sapling_output],
                 orchard_actions: vec![unshifted, shifted_nonzero],
-                ironwood_actions: vec![shifted_zero, unshifted],
-                ironwood_bundle_variant: 0,
+                ironwood: CompactIronwoodBundle::legacy(vec![shifted_zero, unshifted]),
             },
+        ),
+        (
+            "direct ironwood joinsplit payment 2x2+5x5",
+            crate::parser::parse_transaction(
+                include_bytes!("../parser/v7/fixtures/mixed-payment.bin"),
+                transaction::Hash([5; 32]),
+                7,
+            )
+            .unwrap(),
+        ),
+        (
+            "direct ironwood joinsplit orchard key switch 10x2",
+            crate::parser::parse_transaction(
+                include_bytes!("../parser/v7/fixtures/orchard-key-switch.bin"),
+                transaction::Hash([6; 32]),
+                8,
+            )
+            .unwrap(),
         ),
     ];
     for (name, tx) in &shaped_txs {
@@ -472,12 +530,14 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
             txid: transaction::Hash([i as u8; 32]),
             fee: if i % 3 == 0 { 0 } else { (i as u32) * 1_000 },
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends: if i % 2 == 0 { vec![[i as u8; 32]] } else { Vec::new() },
             sapling_outputs: if i % 2 == 1 { vec![sapling_output] } else { Vec::new() },
             orchard_actions: if i % 4 == 0 { vec![shifted_nonzero] } else { Vec::new() },
-            ironwood_actions: if i % 5 == 0 { vec![unshifted] } else { Vec::new() },
-            ironwood_bundle_variant: 0,
+            ironwood: CompactIronwoodBundle::legacy(if i % 5 == 0 {
+                vec![unshifted]
+            } else {
+                Vec::new()
+            }),
         })
         .collect();
     assert_wire_matches_proto(
@@ -509,12 +569,10 @@ fn direct_encode_matches_prost_byte_for_byte_across_block_shapes() {
                 txid: transaction::Hash([0xaa; 32]),
                 fee: 0,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
                 sapling_spends: Vec::new(),
                 sapling_outputs: Vec::new(),
                 orchard_actions: Vec::new(),
-                ironwood_actions: Vec::new(),
-                ironwood_bundle_variant: 0,
+                ironwood: None,
             },
             shaped_txs[4].1.clone(),
         ],
@@ -565,10 +623,14 @@ fn direct_encode_matches_prost_on_generated_block_fuzz_matrix() {
             let mk_actions = |n: usize, next: &mut dyn FnMut() -> u64| {
                 (0..n)
                     .map(|_| {
-                        let shifted = match next() % 3 {
-                            0 => None,
-                            1 => Some([0; 32]),
-                            _ => Some([next() as u8; 32]),
+                        let shifted = if epk_shift::ENABLED {
+                            match next() % 3 {
+                                0 => None,
+                                1 => Some([0; 32]),
+                                _ => Some([next() as u8; 32]),
+                            }
+                        } else {
+                            None
                         };
                         CompactShieldedAction {
                             nullifier: [next() as u8; 32],
@@ -581,11 +643,44 @@ fn direct_encode_matches_prost_on_generated_block_fuzz_matrix() {
                     .collect::<Vec<_>>()
             };
             let orchard_actions = mk_actions((next() % 4) as usize, &mut next);
-            let ironwood_actions = mk_actions((next() % 4) as usize, &mut next);
+            let ironwood = match next() % 4 {
+                0 => {
+                    let count = if next() % 2 == 0 { 2 } else { 5 };
+                    let nullifiers = (0..count).map(|_| [next() as u8; 32]).collect();
+                    let outputs = (0..count)
+                        .map(|_| CompactIronwoodOutput {
+                            commitment: [next() as u8; 32],
+                            ephemeral_key: [next() as u8; 32],
+                            ciphertext: [next() as u8; 52],
+                            opaque_payload: IronwoodOpaquePayload::filled(next() as u8),
+                        })
+                        .collect();
+                    Some(CompactIronwoodBundle::JoinSplits(vec![CompactJoinSplit {
+                        nullifiers,
+                        outputs,
+                    }]))
+                }
+                1 => {
+                    let nullifiers = (0..10).map(|_| [next() as u8; 32]).collect();
+                    let outputs = (0..2)
+                        .map(|_| CompactIronwoodOutput {
+                            commitment: [next() as u8; 32],
+                            ephemeral_key: [next() as u8; 32],
+                            ciphertext: [next() as u8; 52],
+                            opaque_payload: IronwoodOpaquePayload::filled(next() as u8),
+                        })
+                        .collect();
+                    Some(CompactIronwoodBundle::JoinSplits(vec![CompactJoinSplit {
+                        nullifiers,
+                        outputs,
+                    }]))
+                }
+                _ => CompactIronwoodBundle::legacy(mk_actions((next() % 4) as usize, &mut next)),
+            };
             if spends.is_empty()
                 && outputs.is_empty()
                 && orchard_actions.is_empty()
-                && ironwood_actions.is_empty()
+                && ironwood.is_none()
             {
                 spends.push([0xfe; 32]);
             }
@@ -594,12 +689,10 @@ fn direct_encode_matches_prost_on_generated_block_fuzz_matrix() {
                 txid: transaction::Hash([next() as u8; 32]),
                 fee: if next() % 3 == 0 { 0 } else { next() as u32 },
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
                 sapling_spends: spends,
                 sapling_outputs: outputs,
                 orchard_actions,
-                ironwood_actions,
-                ironwood_bundle_variant: 0,
+                ironwood,
             });
         }
         let record = CompactBlockRecord {
@@ -622,7 +715,10 @@ fn direct_encode_matches_prost_on_generated_block_fuzz_matrix() {
 fn shielded_only_filter_matches_prost_across_many_transactions() {
     let sapling_output =
         CompactSaplingOutput { cmu: [0x11; 32], ephemeral_key: [0x22; 32], ciphertext: [0x33; 52] };
-    let shifted = CompactShieldedAction { ephemeral_key_shifted: Some([0x77; 32]), ..action(0x44) };
+    let shifted = CompactShieldedAction {
+        ephemeral_key_shifted: epk_shift::ENABLED.then_some([0x77; 32]),
+        ..action(0x44)
+    };
     let unshifted = CompactShieldedAction { ephemeral_key_shifted: None, ..action(0x55) };
 
     for tx_count in [0usize, 1, 2, 23, 24, 25, 26, 48, 49, 100] {
@@ -638,12 +734,10 @@ fn shielded_only_filter_matches_prost_across_many_transactions() {
                             txid: transaction::Hash([i as u8; 32]),
                             fee: (i as u32) * 100,
                             orchard_spend_nullifiers: Vec::new(),
-                            ironwood_spend_nullifiers: Vec::new(),
                             sapling_spends: Vec::new(),
                             sapling_outputs: Vec::new(),
                             orchard_actions: Vec::new(),
-                            ironwood_actions: Vec::new(),
-                            ironwood_bundle_variant: 0,
+                            ironwood: None,
                         }
                     } else {
                         CompactTransaction {
@@ -651,16 +745,16 @@ fn shielded_only_filter_matches_prost_across_many_transactions() {
                             txid: transaction::Hash([i as u8; 32]),
                             fee: if i % 3 == 0 { 0 } else { (i as u32) * 1_000 },
                             orchard_spend_nullifiers: Vec::new(),
-                            ironwood_spend_nullifiers: Vec::new(),
                             sapling_spends: vec![[i as u8; 32]; i % 3],
                             sapling_outputs: vec![sapling_output; (i + 1) % 2],
                             orchard_actions: if i % 4 == 0 { vec![shifted] } else { Vec::new() },
-                            ironwood_actions: if i % 5 == 0 || (i % 3 == 0 && (i + 1) % 2 == 0) {
-                                vec![unshifted]
-                            } else {
-                                Vec::new()
-                            },
-                            ironwood_bundle_variant: 0,
+                            ironwood: CompactIronwoodBundle::legacy(
+                                if i % 5 == 0 || (i % 3 == 0 && (i + 1) % 2 == 0) {
+                                    vec![unshifted]
+                                } else {
+                                    Vec::new()
+                                },
+                            ),
                         }
                     }
                 })
@@ -695,40 +789,39 @@ fn shielded_only_filter_matches_prost_across_many_transactions() {
 
 #[test]
 fn encode_enforces_exact_max_record_bytes_boundary() {
-    // Envelope (73 bytes) + header/metadata (72 bytes for height=1, time=0, trees=0)
-    // + one tx with index=u64::MAX, fee=u32::MAX, 55_550 Sapling spends (1_999_855 bytes)
+    // Envelope (77 bytes) + header/metadata (85 bytes for height=128, time=1<<28, sapling=1<<28)
+    // + one tx with index=1, fee=0, 55_549 Sapling spends + 1 Orchard spend nullifier
     // = 2_000_000 bytes (exact MAX_RECORD_BYTES).
     let mut record = CompactBlockRecord {
-        height: 1,
+        height: 128,
         hash: block::Hash([0x11; 32]),
         previous_hash: block::Hash([0x22; 32]),
-        time: 0,
+        time: 1 << 28,
         transactions: vec![CompactTransaction {
-            index: u64::MAX,
+            index: 1,
             txid: transaction::Hash([0x33; 32]),
-            fee: u32::MAX,
-            orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
-            sapling_spends: vec![[0x44; 32]; 55_550],
+            fee: 0,
+            orchard_spend_nullifiers: vec![[0x66; 32]],
+            sapling_spends: vec![[0x44; 32]; 55_549],
             sapling_outputs: Vec::new(),
             orchard_actions: Vec::new(),
-            ironwood_actions: Vec::new(),
-            ironwood_bundle_variant: 0,
+            ironwood: None,
         }],
-        end_tree_sizes: TreeSizes::default(),
+        end_tree_sizes: TreeSizes { sapling: 1 << 28, orchard: 0, ironwood: 0 },
     };
     let encoded = record.encode().unwrap();
     assert_eq!(encoded.len(), MAX_RECORD_BYTES);
-    let (_, _, _, payload) = protobuf_envelope(&encoded).unwrap();
-    assert_eq!(payload, record.to_proto().encode_to_vec().as_slice());
+    let env = protobuf_envelope(&encoded).unwrap();
+    assert!(env.ironwood_payloads.is_empty());
+    assert_eq!(env.payload, record.to_proto().encode_to_vec().as_slice());
     assert_eq!(CompactBlockRecord::decode(&encoded).unwrap(), record);
 
-    // Changing height from 1 (1-byte varint) to 128 (2-byte varint) exceeds MAX_RECORD_BYTES by 1.
-    record.height = 128;
+    // Changing height from 128 (2-byte varint) to 16_384 (3-byte varint) exceeds MAX_RECORD_BYTES by 1.
+    record.height = 16_384;
     assert_eq!(record.encode(), Err(CodecError::Length));
 
     // Restoring height and adding one more spend also exceeds MAX_RECORD_BYTES.
-    record.height = 1;
+    record.height = 128;
     record.transactions[0].sapling_spends.push([0x55; 32]);
     assert_eq!(record.encode(), Err(CodecError::Length));
 }
@@ -956,9 +1049,151 @@ fn range_decoder_random_offset_corruption_never_panics_or_returns_wrong_record()
 }
 
 #[test]
-fn decode_ironwood_payloads_rejects_oversized_count_without_oom() {
-    for bytes in [&[0xff, 0xff, 0xff, 0xff][..], &1u32.to_be_bytes()[..], &100u32.to_be_bytes()[..]]
-    {
-        assert_eq!(decode_ironwood_payloads(bytes), Err(CodecError::Truncated));
+fn self_contained_joinsplit_record_round_trips_and_rejects_corrupt_tails() {
+    for bytes in [
+        include_bytes!("../parser/v7/fixtures/orchard-key-switch.bin").as_slice(),
+        include_bytes!("../parser/v7/fixtures/mixed-payment.bin").as_slice(),
+    ] {
+        let tx = crate::parser::parse_transaction(bytes, transaction::Hash([1; 32]), 1).unwrap();
+        let expected_outputs = tx.ironwood_join_split_output_count();
+        let record = crate::test_utils::record(100, vec![tx]);
+        let encoded = record.encode().unwrap();
+        assert_eq!(encoded[0], BLOCK_FORMAT_VERSION);
+
+        let borrowed = EncodedBlockRef::decode(&encoded).unwrap();
+        assert_eq!(borrowed.payload, record.to_proto().encode_to_vec().as_slice());
+        assert_eq!(
+            borrowed.ironwood_payloads.len(),
+            expected_outputs * IRONWOOD_OPAQUE_PAYLOAD_BYTES
+        );
+        assert_eq!(CompactBlockRecord::decode(&encoded).unwrap(), record);
+
+        // Old block versions (1..=4) must fail closed.
+        for old_version in 1u8..=4 {
+            let mut old = encoded.clone();
+            old[0] = old_version;
+            assert_eq!(CompactBlockRecord::decode(&old), Err(CodecError::InvalidRecord));
+        }
+
+        // Extra or missing payload chunk in the tail must fail closed.
+        let mut extra = encoded.clone();
+        let count_off = PROTOBUF_ENVELOPE_BYTES - size_of::<u32>();
+        extra[count_off..count_off + 4]
+            .copy_from_slice(&((expected_outputs + 1) as u32).to_be_bytes());
+        extra.extend_from_slice(&[0xee; IRONWOOD_OPAQUE_PAYLOAD_BYTES]);
+        assert_eq!(CompactBlockRecord::decode(&extra), Err(CodecError::InvalidRecord));
+
+        let mut short = encoded[..encoded.len() - IRONWOOD_OPAQUE_PAYLOAD_BYTES].to_vec();
+        short[count_off..count_off + 4]
+            .copy_from_slice(&((expected_outputs - 1) as u32).to_be_bytes());
+        assert_eq!(CompactBlockRecord::decode(&short), Err(CodecError::InvalidRecord));
+
+        // Response-only marker or inline opaque payload in stored protobuf must fail closed.
+        let mut with_marker = record.to_proto();
+        with_marker.ironwood_opaque_payloads_included = true;
+        let payload = with_marker.encode_to_vec();
+        let mut bad_marker = encoded[..PROTOBUF_ENVELOPE_BYTES - 2 * size_of::<u32>()].to_vec();
+        bad_marker.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bad_marker.extend_from_slice(&(expected_outputs as u32).to_be_bytes());
+        bad_marker.extend_from_slice(&payload);
+        bad_marker.extend_from_slice(borrowed.ironwood_payloads);
+        assert_eq!(CompactBlockRecord::decode(&bad_marker), Err(CodecError::InvalidRecord));
+
+        let mut with_inline = record.to_proto();
+        with_inline.vtx[0].ironwood_join_splits[0].outputs[0].opaque_payload =
+            vec![0xaa; IRONWOOD_OPAQUE_PAYLOAD_BYTES];
+        let payload = with_inline.encode_to_vec();
+        let mut bad_inline = encoded[..PROTOBUF_ENVELOPE_BYTES - 2 * size_of::<u32>()].to_vec();
+        bad_inline.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bad_inline.extend_from_slice(&(expected_outputs as u32).to_be_bytes());
+        bad_inline.extend_from_slice(&payload);
+        bad_inline.extend_from_slice(borrowed.ironwood_payloads);
+        assert_eq!(CompactBlockRecord::decode(&bad_inline), Err(CodecError::InvalidRecord));
+
+        // Mixing legacy ironwood_actions with ironwood_join_splits must fail closed.
+        let mut mixed = record.to_proto();
+        mixed.vtx[0].ironwood_actions.push(Default::default());
+        let payload = mixed.encode_to_vec();
+        let mut bad_mixed = encoded[..PROTOBUF_ENVELOPE_BYTES - 2 * size_of::<u32>()].to_vec();
+        bad_mixed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bad_mixed.extend_from_slice(&(expected_outputs as u32).to_be_bytes());
+        bad_mixed.extend_from_slice(&payload);
+        bad_mixed.extend_from_slice(borrowed.ironwood_payloads);
+        assert_eq!(CompactBlockRecord::decode(&bad_mixed), Err(CodecError::InvalidRecord));
     }
+}
+
+#[test]
+fn rejects_empty_malformed_and_mixed_joinsplits_before_writing() {
+    let parse = |bytes: &[u8]| {
+        crate::parser::parse_transaction(bytes, transaction::Hash([1; 32]), 1).unwrap()
+    };
+    let payment = parse(include_bytes!("../parser/v7/fixtures/mixed-payment.bin"));
+    let switch = parse(include_bytes!("../parser/v7/fixtures/orchard-key-switch.bin"));
+    let mut malformed = payment.ironwood_join_splits()[0].clone();
+    malformed.outputs.pop();
+    for bundle in [
+        CompactIronwoodBundle::Legacy(vec![]),
+        CompactIronwoodBundle::JoinSplits(vec![]),
+        CompactIronwoodBundle::JoinSplits(vec![malformed]),
+        CompactIronwoodBundle::JoinSplits(vec![
+            payment.ironwood_join_splits()[0].clone(),
+            switch.ironwood_join_splits()[0].clone(),
+        ]),
+    ] {
+        let mut tx = payment.clone();
+        tx.ironwood = Some(bundle);
+        assert_eq!(
+            crate::test_utils::record(100, vec![tx]).encode(),
+            Err(CodecError::InvalidRecord)
+        );
+    }
+}
+
+#[test]
+fn exact_ironwood_payload_byte_boundary_accepts_1183_and_refuses_1184() {
+    let make_split = |n: usize| CompactJoinSplit {
+        nullifiers: vec![[1; 32]; n],
+        outputs: vec![
+            CompactIronwoodOutput {
+                commitment: [2; 32],
+                ephemeral_key: [3; 32],
+                ciphertext: [4; 52],
+                opaque_payload: IronwoodOpaquePayload::filled(0x5a),
+            };
+            n
+        ],
+    };
+    let make_block = |fives: usize, twos: usize| {
+        let mut splits = vec![make_split(5); fives];
+        splits.extend(std::iter::repeat_n(make_split(2), twos));
+        let outputs = (fives * 5 + twos * 2) as u32;
+        CompactBlockRecord {
+            end_tree_sizes: TreeSizes { sapling: 0, orchard: 0, ironwood: outputs },
+            ..crate::test_utils::record(
+                100,
+                vec![CompactTransaction {
+                    index: 1,
+                    txid: transaction::Hash([7; 32]),
+                    fee: 0,
+                    orchard_spend_nullifiers: Vec::new(),
+                    sapling_spends: Vec::new(),
+                    sapling_outputs: Vec::new(),
+                    orchard_actions: Vec::new(),
+                    ironwood: Some(CompactIronwoodBundle::JoinSplits(splits)),
+                }],
+            )
+        }
+    };
+
+    // 235*5 + 4*2 = 1,183 outputs -> 1,999,270 B <= MAX_IRONWOOD_PAYLOAD_BYTES (2,000,000 B).
+    let at_limit = make_block(235, 4);
+    assert_eq!(at_limit.ironwood_payload_count(), 1_183);
+    let encoded = at_limit.encode().unwrap();
+    assert_eq!(CompactBlockRecord::decode(&encoded).unwrap(), at_limit);
+
+    // 236*5 + 2*2 = 1,184 outputs -> 2,000,960 B > MAX_IRONWOOD_PAYLOAD_BYTES.
+    let over_limit = make_block(236, 2);
+    assert_eq!(over_limit.ironwood_payload_count(), 1_184);
+    assert_eq!(over_limit.encode(), Err(CodecError::Length));
 }

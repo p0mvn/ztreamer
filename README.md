@@ -19,7 +19,7 @@ cargo install --locked --git https://github.com/zcashlabs/ztreamer ztreamerd
 
 Add `--features otlp` for the trace export over OTLP/gRPC (`--otlp-endpoint`). The default build has no trace export.
 
-Add `--features epk-shift` to store and serve `[2^64] * epk` for each Orchard and Ironwood action (field 5 of `CompactOrchardAction`). A wallet can use it to do trial decryption with 64 doublings instead of 128. The feature changes the index format. A build with it cannot open, replicate or restore an index of a build without it, so build the index again when you change it.
+Add `--features epk-shift` to store and serve `[2^64] * epk` for each Orchard and legacy variant-0 Ironwood action (field 5 of `CompactOrchardAction`). Direct v7 Ironwood JoinSplit outputs (`CompactIronwoodOutput`) do not carry shifted keys. A wallet can use it to do trial decryption with 64 doublings instead of 128. The feature changes the index format. A build with it cannot open, replicate or restore an index of a build without it, so build the index again when you change it.
 
 ### Docker
 
@@ -79,6 +79,8 @@ First, ztreamerd imports sealed ranges from the one `--replicate-from` source. O
 
 - the `http://` or `https://` base URL of a snapshot; or
 - the `host:port` of a ztreamerd peer. The peer serves the Replicator service on its gRPC listener, without TLS.
+
+Newly sealed ranges use self-contained block records (`range_version` 3 plain / 4 `epk-shift`: compact protobuf plus contiguous `1,690`-byte Ironwood JoinSplit opaque payloads) inside manifest v1, while historical pre-NU9 published ranges (`range_version` 1 / 2) remain readable. Both embedded and replicated remote nodes store and serve the same complete ranges; rebuild existing local indexes for schema 7/8.
 
 The import refuses a manifest that the built-in snapshot key did not sign. To import a snapshot of `export-snapshot`, give its 32-byte Ed25519 verification key as hex: `--snapshot-key HEX`. The import also refuses a manifest of a different network or genesis block.
 

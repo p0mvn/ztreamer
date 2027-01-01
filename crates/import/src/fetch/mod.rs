@@ -36,6 +36,7 @@ use tokio_stream::{Stream, StreamExt as _};
 use tonic::{Code, Streaming, transport::Channel};
 use tracing::{debug, warn};
 use zakura_chain::block;
+use ztreamer_chain::codec::MAX_RANGE_BLOB_BYTES;
 use ztreamer_protocol::replicate::{
     self, GetRangeRequest, ListRangesRequest, RangeChunk, replicator_client::ReplicatorClient,
 };
@@ -389,6 +390,15 @@ impl Fetcher {
         fields(start_height = entry.start_height, bytes = entry.blob_len, resumes = 0)
     )]
     pub async fn blob(&self, entry: &ManifestEntry) -> Result<Bytes, FetchError> {
+        if entry.blob_len > MAX_RANGE_BLOB_BYTES {
+            return Err(FetchError::Digest {
+                start_height: entry.start_height,
+                mismatch: BlobMismatch::Len {
+                    expected: MAX_RANGE_BLOB_BYTES,
+                    actual: entry.blob_len,
+                },
+            });
+        }
         let mut blob = BytesMut::new();
         let mut stalled = StalledResumes::from(self.resume_rule);
         let mut resumes = 0_u32;
@@ -439,12 +449,18 @@ impl Fetcher {
     /// Appends the bytes of the blob of `entry` from `blob.len()` to `blob`, with one request.
     async fn transfer(&self, entry: &ManifestEntry, blob: &mut BytesMut) -> Result<(), FetchError> {
         let mut chunks = self.source.fetch_blob(entry, blob.len() as u64).await?;
-        // More bytes than the entry gives fail the digest check: stop reading.
-        while blob.len() as u64 <= entry.blob_len {
-            let Some(chunk) = chunks.next().await else {
-                break;
-            };
-            blob.extend_from_slice(&chunk?);
+        // More bytes than the entry gives fail the digest check: stop before copying oversized
+        // chunks into memory.
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            let next_len = (blob.len() as u64).saturating_add(chunk.len() as u64);
+            if next_len > entry.blob_len {
+                return Err(FetchError::Digest {
+                    start_height: entry.start_height,
+                    mismatch: BlobMismatch::Len { expected: entry.blob_len, actual: next_len },
+                });
+            }
+            blob.extend_from_slice(&chunk);
         }
         let received = blob.len() as u64;
         if received < entry.blob_len {

@@ -27,7 +27,11 @@ fn reference(records: &[CompactBlockRecord]) -> Vec<Frontiers> {
             txs.iter().flat_map(pool).map(|action| action.commitment).collect::<Vec<_>>()
         };
         let sapling = txs.iter().flat_map(|tx| &tx.sapling_outputs).map(|o| o.cmu).collect();
-        (sapling, actions(|tx| &tx.orchard_actions), actions(|tx| &tx.ironwood_actions))
+        (
+            sapling,
+            actions(|tx| &tx.orchard_actions),
+            txs.iter().flat_map(|tx| tx.ironwood_outputs()).map(|(cm, _)| *cm).collect::<Vec<_>>(),
+        )
     };
     let mut sapling = Frontier::<SaplingNode, DEPTH>::empty();
     let (mut orchard, mut ironwood) = (Frontier::empty(), Frontier::empty());
@@ -57,7 +61,9 @@ fn records(count: u32) -> Vec<CompactBlockRecord> {
         .map(|mut block| {
             if block.height > 600 {
                 for tx in &mut block.transactions {
-                    tx.ironwood_actions = tx.orchard_actions.clone();
+                    tx.ironwood = ztreamer_chain::types::CompactIronwoodBundle::legacy(
+                        tx.orchard_actions.clone(),
+                    );
                 }
             }
             sizes = sizes.checked_add(block.additions()).unwrap();
@@ -298,12 +304,10 @@ fn concurrent_three_pool_hash_matches_single_thread_subtrees_and_error_order() {
             txid: transaction::Hash([0x55; 32]),
             fee: 0,
             orchard_spend_nullifiers: Vec::new(),
-            ironwood_spend_nullifiers: Vec::new(),
             sapling_spends: Vec::new(),
             sapling_outputs: vec![sapling_out],
             orchard_actions: vec![orchard_act],
-            ironwood_actions: vec![orchard_act],
-            ironwood_bundle_variant: 0,
+            ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![orchard_act]),
         }],
     );
     completing.end_tree_sizes = start_sizes.checked_add(completing.additions()).unwrap();
@@ -404,12 +408,13 @@ fn concurrent_hash_handles_empty_middle_pool_and_ironwood_only() {
                     txid: transaction::Hash([height as u8; 32]),
                     fee: 0,
                     orchard_spend_nullifiers: Vec::new(),
-                    ironwood_spend_nullifiers: Vec::new(),
                     sapling_spends: Vec::new(),
                     sapling_outputs: vec![sapling_out; 100],
                     orchard_actions: Vec::new(),
-                    ironwood_actions: vec![orchard_act; 100],
-                    ironwood_bundle_variant: 0,
+                    ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![
+                        orchard_act;
+                        100
+                    ]),
                 }],
             );
             sizes = sizes.checked_add(block.additions()).unwrap();
@@ -445,12 +450,13 @@ fn concurrent_hash_handles_empty_middle_pool_and_ironwood_only() {
                     txid: transaction::Hash([0x80 + height as u8; 32]),
                     fee: 0,
                     orchard_spend_nullifiers: Vec::new(),
-                    ironwood_spend_nullifiers: Vec::new(),
                     sapling_spends: Vec::new(),
                     sapling_outputs: Vec::new(),
                     orchard_actions: Vec::new(),
-                    ironwood_actions: vec![orchard_act; 100],
-                    ironwood_bundle_variant: 0,
+                    ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![
+                        orchard_act;
+                        100
+                    ]),
                 }],
             );
             sizes = sizes.checked_add(block.additions()).unwrap();
@@ -496,12 +502,13 @@ fn tree_frontiers_rejects_noncanonical_and_malformed_rows_per_pool() {
                 txid: transaction::Hash([height as u8; 32]),
                 fee: 0,
                 orchard_spend_nullifiers: Vec::new(),
-                ironwood_spend_nullifiers: Vec::new(),
                 sapling_spends: Vec::new(),
                 sapling_outputs: vec![sapling_out; count],
                 orchard_actions: vec![orchard_act; count],
-                ironwood_actions: vec![orchard_act; count],
-                ironwood_bundle_variant: 0,
+                ironwood: ztreamer_chain::types::CompactIronwoodBundle::legacy(vec![
+                    orchard_act;
+                    count
+                ]),
             }]
         };
         let mut blk = record(height, txs);
@@ -614,4 +621,72 @@ fn tree_frontiers_rejects_noncanonical_and_malformed_rows_per_pool() {
         assert!(index.latest().unwrap().tree_frontiers(1, target_sizes).unwrap().is_some());
         assert!(index.latest().unwrap().tree_frontiers(2, target_sizes).unwrap().is_some());
     }
+}
+
+#[test]
+fn direct_joinsplit_10x2_tree_and_recovery_rho_positions_match_independent_oracle() {
+    use zakura_recovery_primitives::{Leaf, Pool as RecoveryPool, RecoveryFrontier};
+    use ztreamer_chain::types::{
+        CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit, IronwoodOpaquePayload,
+    };
+
+    // Four distinct canonical Pallas commitments (Orchard/Ironwood leaves).
+    let cmxs: Vec<[u8; 32]> =
+        distinct_nodes::<OrchardNode>(4, 1_000).into_iter().map(|n| n.to_bytes()).collect();
+    // 20 distinct canonical Pallas nullifiers (10 per 10x2 key-switch JoinSplit).
+    let nfs: Vec<[u8; 32]> =
+        distinct_nodes::<OrchardNode>(20, 2_000).into_iter().map(|n| n.to_bytes()).collect();
+
+    let make_output = |cmx: [u8; 32], fill: u8| CompactIronwoodOutput {
+        commitment: cmx,
+        ephemeral_key: [3; 32],
+        ciphertext: [4; 52],
+        opaque_payload: IronwoodOpaquePayload::filled(fill),
+    };
+    let split_0 = CompactJoinSplit {
+        nullifiers: nfs[0..10].to_vec(),
+        outputs: vec![make_output(cmxs[0], 0x10), make_output(cmxs[1], 0x11)],
+    };
+    let split_1 = CompactJoinSplit {
+        nullifiers: nfs[10..20].to_vec(),
+        outputs: vec![make_output(cmxs[2], 0x12), make_output(cmxs[3], 0x13)],
+    };
+    let tx = CompactTransaction {
+        index: 1,
+        txid: transaction::Hash([0xaa; 32]),
+        fee: 0,
+        orchard_spend_nullifiers: Vec::new(),
+        sapling_spends: Vec::new(),
+        sapling_outputs: Vec::new(),
+        orchard_actions: Vec::new(),
+        ironwood: Some(CompactIronwoodBundle::JoinSplits(vec![split_0, split_1])),
+    };
+    let mut blk0 = record(0, vec![tx]);
+    blk0.end_tree_sizes = TreeSizes { sapling: 0, orchard: 0, ironwood: 4 };
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = open_index(dir.path());
+    populate(&index, &[blk0], None);
+    index.extend_trees(usize::MAX).unwrap();
+    index.extend_recovery().unwrap();
+
+    // Independent Ironwood commitment-tree oracle: append all 4 cmx values directly.
+    let mut expected_iw = Frontier::<OrchardNode, DEPTH>::empty();
+    for cmx in &cmxs {
+        assert!(expected_iw.append(OrchardNode::leaf(cmx).unwrap()));
+    }
+    let snap = index.latest().unwrap();
+    let frontiers =
+        snap.tree_frontiers(0, TreeSizes { sapling: 0, orchard: 0, ironwood: 4 }).unwrap().unwrap();
+    assert_eq!(frontiers.ironwood, OrchardNode::rpc_bytes(expected_iw));
+
+    // Independent recovery-tree oracle: rho restarts at index 0 per JoinSplit record, so the
+    // four leaves pair (cmxs[0], nfs[0]), (cmxs[1], nfs[1]), (cmxs[2], nfs[10]), (cmxs[3], nfs[11]).
+    let mut expected_recovery = RecoveryFrontier::new(RecoveryPool::Ironwood);
+    for (cm_i, nf_i) in [(0, 0), (1, 1), (2, 10), (3, 11)] {
+        expected_recovery.append(&Leaf::ironwood(&cmxs[cm_i], &nfs[nf_i]));
+    }
+    let actual_state = snap.recovery_state(0).unwrap().unwrap();
+    assert_eq!(actual_state.trees[2].root(), expected_recovery.root());
+    assert_eq!(actual_state.trees[2].notes(), 4);
 }

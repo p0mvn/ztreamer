@@ -425,92 +425,8 @@ fn only_a_tip_change_makes_a_reconcile_span() {
 }
 
 #[test]
-fn incomplete_volatile_head_stays_incomplete_across_unchanged_tip_and_extension() {
-    tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        let index = open_index(dir.path());
-        let config = PipelineConfig::default();
-
-        // Seed durable blocks 0..=90 (PERSIST_DEPTH = 10 behind tip 100) with payload coverage through 90.
-        let mut source = Source((0..=100).map(raw_block).collect());
-        let HeadSyncOutcome::Updated { state, volatile: seeded } =
-            sync_head_outcome(&index, &mut source, &[], &[], true, config).await.unwrap()
-        else {
-            panic!("expected initial sync update");
-        };
-        assert!(seeded.ironwood_payloads_complete);
-        let durable_h = state.durable_tip().unwrap().height;
-        assert_eq!(durable_h, 90);
-        assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), Some(durable_h));
-
-        // Build an incomplete volatile head over heights 91..=92 on top of durable 90.
-        let mut builder = OrderedBuilder::new(state, config.max_pending_bytes).unwrap();
-        for h in (durable_h + 1)..=(durable_h + 2) {
-            builder.push(ztreamer_chain::parser::parse_block(&raw_block(h)).unwrap()).unwrap();
-        }
-        let (volatile, volatile_payloads, _) =
-            builder.drain_records_with_payloads(durable_h + 2, config.max_batch_bytes).unwrap();
-        assert_eq!(volatile.len(), 2);
-
-        // (a) Unchanged-tip poll returns Unchanged without cloning the volatile head or payloads.
-        let mut unchanged = TipOnly(BlockId::new(durable_h + 2, hash(durable_h + 2)));
-        assert_eq!(
-            sync_head_outcome(&index, &mut unchanged, &volatile, &volatile_payloads, false, config)
-                .await
-                .unwrap(),
-            HeadSyncOutcome::Unchanged(state)
-        );
-
-        // (b) Extending to 95 keeps retained incomplete blocks 91..=92 volatile, so volatile remains incomplete.
-        let mut mid_source = Source((0..=(durable_h + 5)).map(raw_block).collect());
-        let HeadSyncOutcome::Updated { state: mid_state, volatile: mid_volatile } =
-            sync_head_outcome(
-                &index,
-                &mut mid_source,
-                &volatile,
-                &volatile_payloads,
-                false,
-                config,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected extension update");
-        };
-        assert_eq!(mid_state.durable_tip().unwrap().height, durable_h);
-        assert!(!mid_volatile.ironwood_payloads_complete);
-        assert_eq!(mid_volatile.blocks.len(), 5);
-
-        // (c) Extending from 95 -> 105 promotes retained incomplete blocks 91..=92 into durable 91..=95;
-        // durable watermark must remain at 90, while the new volatile tail 96..=105 is complete.
-        let mut extended = Source((0..=(durable_h + 15)).map(raw_block).collect());
-        let HeadSyncOutcome::Updated { state: next_state, volatile: next_volatile } =
-            sync_head_outcome(
-                &index,
-                &mut extended,
-                &mid_volatile.blocks,
-                &mid_volatile.ironwood_payloads,
-                mid_volatile.ironwood_payloads_complete,
-                config,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected promotion update");
-        };
-        assert_eq!(next_state.durable_tip().unwrap().height, durable_h + 5);
-        assert_eq!(index.latest().unwrap().ironwood_payloads_through().unwrap(), Some(durable_h));
-        assert_eq!(next_volatile.blocks.len(), 10);
-        assert!(next_volatile.ironwood_payloads_complete);
-    });
-}
-
-#[test]
-fn unchanged_head_poll_reuses_volatile_payload_allocation() {
+fn unchanged_head_poll_reuses_volatile_head_allocation() {
     use std::sync::Arc;
-    use ztreamer_chain::types::{
-        IRONWOOD_OPAQUE_PAYLOAD_BYTES, IronwoodBlockPayloads, IronwoodTxPayloads,
-    };
 
     tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -518,25 +434,16 @@ fn unchanged_head_poll_reuses_volatile_payload_allocation() {
         let config = PipelineConfig::default();
 
         let mut source = Source((0..=12).map(raw_block).collect());
-        let HeadSyncOutcome::Updated { state, mut volatile } =
-            sync_head_outcome(&index, &mut source, &[], &[], true, config).await.unwrap()
+        let HeadSyncOutcome::Updated { state, volatile } =
+            sync_head_outcome(&index, &mut source, &[], config).await.unwrap()
         else {
             panic!("expected initial sync update");
         };
-        let tip = volatile.blocks.last().unwrap();
+        let tip = volatile.last().unwrap();
         let tip_id = BlockId::new(tip.height, tip.hash);
-        volatile.ironwood_payloads = vec![IronwoodBlockPayloads {
-            height: tip.height,
-            entries: vec![IronwoodTxPayloads {
-                tx_index: 1,
-                action_count: 1,
-                payload_len: IRONWOOD_OPAQUE_PAYLOAD_BYTES as u16,
-                raw_bytes: vec![0xab; IRONWOOD_OPAQUE_PAYLOAD_BYTES],
-            }],
-        }];
 
         let follower = HeadFollower::new(Arc::clone(&index), state);
-        follower.publish_volatile_head(state, volatile).unwrap();
+        follower.publish_head(state, volatile).unwrap();
         let before = follower.snapshot();
 
         let mut unchanged = TipOnly(tip_id);
@@ -544,7 +451,72 @@ fn unchanged_head_poll_reuses_volatile_payload_allocation() {
         let after = follower.snapshot();
 
         assert!(Arc::ptr_eq(&before.volatile_head, &after.volatile_head));
-        assert!(Arc::ptr_eq(&before.volatile_ironwood_payloads, &after.volatile_ironwood_payloads));
         assert!(after.tip_fresh);
     });
+}
+
+#[test]
+fn volatile_head_rejects_malformed_or_oversized_joinsplits_without_mutating_snapshot() {
+    use std::sync::Arc;
+    use zakura_chain::transaction;
+    use ztreamer_chain::types::{
+        CompactIronwoodBundle, CompactIronwoodOutput, CompactJoinSplit, CompactTransaction,
+        IronwoodOpaquePayload,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = Arc::new(open_index(dir.path()));
+    let state = index.state().unwrap();
+    let follower = HeadFollower::new(Arc::clone(&index), state);
+    let before = follower.snapshot();
+
+    // 10 nullifiers with 0 outputs violates JoinSplit dimensions.
+    let malformed_tx = CompactTransaction {
+        index: 1,
+        txid: transaction::Hash([1; 32]),
+        fee: 0,
+        orchard_spend_nullifiers: Vec::new(),
+        sapling_spends: Vec::new(),
+        sapling_outputs: Vec::new(),
+        orchard_actions: Vec::new(),
+        ironwood: Some(CompactIronwoodBundle::JoinSplits(vec![CompactJoinSplit {
+            nullifiers: vec![[2; 32]; 10],
+            outputs: Vec::new(),
+        }])),
+    };
+    let malformed = ztreamer_chain::test_utils::record(0, vec![malformed_tx]);
+    assert!(follower.publish_head(state, vec![malformed]).is_err());
+    assert_eq!(follower.snapshot(), before);
+
+    // 1,184 outputs exceed MAX_IRONWOOD_PAYLOAD_BYTES (2,000,000 B).
+    let output = CompactIronwoodOutput {
+        commitment: [3; 32],
+        ephemeral_key: [4; 32],
+        ciphertext: [5; 52],
+        opaque_payload: IronwoodOpaquePayload::filled(0x77),
+    };
+    let mut splits =
+        vec![
+            CompactJoinSplit { nullifiers: vec![[6; 32]; 5], outputs: vec![output.clone(); 5] };
+            236
+        ];
+    splits.extend(std::iter::repeat_n(
+        CompactJoinSplit { nullifiers: vec![[6; 32]; 2], outputs: vec![output; 2] },
+        2,
+    ));
+    let oversized = ztreamer_chain::test_utils::record(
+        0,
+        vec![CompactTransaction {
+            index: 1,
+            txid: transaction::Hash([2; 32]),
+            fee: 0,
+            orchard_spend_nullifiers: Vec::new(),
+            sapling_spends: Vec::new(),
+            sapling_outputs: Vec::new(),
+            orchard_actions: Vec::new(),
+            ironwood: Some(CompactIronwoodBundle::JoinSplits(splits)),
+        }],
+    );
+    assert!(follower.publish_head(state, vec![oversized]).is_err());
+    assert_eq!(follower.snapshot(), before);
 }

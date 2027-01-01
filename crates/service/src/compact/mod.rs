@@ -83,7 +83,6 @@ pub struct CompactService {
     utxo_max_response_bytes: usize,
     ping_enabled: bool,
     pq_compact_support: bool,
-    ironwood_payload_support: bool,
 }
 
 impl std::fmt::Debug for CompactService {
@@ -92,7 +91,6 @@ impl std::fmt::Debug for CompactService {
             .field("chain_name", &self.chain_name)
             .field("ping_enabled", &self.ping_enabled)
             .field("pq_compact_support", &self.pq_compact_support)
-            .field("ironwood_payload_support", &self.ironwood_payload_support)
             .finish_non_exhaustive()
     }
 }
@@ -136,7 +134,6 @@ impl CompactService {
             utxo_max_response_bytes: MAX_UTXO_RESPONSE_BYTES,
             ping_enabled: false,
             pq_compact_support: false,
-            ironwood_payload_support: false,
         }
     }
 
@@ -193,15 +190,6 @@ impl CompactService {
     /// is set. Off by default.
     pub const fn with_pq_compact_support(mut self, enabled: bool) -> Self {
         self.pq_compact_support = enabled;
-        self
-    }
-
-    /// Serves `CompactTx.ironwoodOpaquePayloads` from the uncompressed `ironwood_payloads` LMDB
-    /// table or volatile head in `GetBlockRange` and `GetMempoolTx`, and sets
-    /// `LightdInfo.ironwoodJoinSplitPayloadSupport` when `enabled` is set and coverage is complete.
-    /// Off by default.
-    pub const fn with_ironwood_payload_support(mut self, enabled: bool) -> Self {
-        self.ironwood_payload_support = enabled;
         self
     }
 
@@ -294,8 +282,8 @@ impl CompactService {
 
     /// Answers `GetLightdInfo`.
     pub fn lightd_info(&self) -> proto::LightdInfo {
-        let tip = self.snapshot().visible_tip;
-        let tip_height = tip.map_or(0, |tip| tip.height);
+        let snapshot = self.snapshot();
+        let tip_height = snapshot.visible_tip.map_or(0, |tip| tip.height);
         let network = self.backend.network();
         let next_upgrade =
             network.activation_list().into_iter().find(|(height, _)| height.0 > tip_height);
@@ -319,35 +307,20 @@ impl CompactService {
             lightwallet_protocol_version: "v0.7.0".to_owned(),
             pq_transparent_support: self.backend.supports_pq_transparent(),
             pq_compact_support: self.pq_compact_support,
-            pq_shielded_support: true,
-            ironwood_join_split_payload_support: self
-                .effective_ironwood_payload_support(&self.snapshot()),
+            pq_shielded_support: self.pq_shielded_support(),
             ..Default::default()
         }
     }
 
-    /// Returns `true` only when `ironwood_payload_support` is enabled AND both the durable index
-    /// and any volatile head blocks have verified complete `ironwood_payloads` coverage.
-    ///
-    /// Pure in-memory check over `snapshot` (no LMDB reads or generation races on async workers).
-    pub(crate) fn effective_ironwood_payload_support(&self, snapshot: &ServingSnapshot) -> bool {
+    /// Returns `true`: every indexed and volatile block in schema 7/8 is self-contained (carrying
+    /// `orchardSpendNullifiers`, `ironwoodJoinSplits`, and contiguous `1,690`-byte Ironwood opaque
+    /// payloads), so embedded and replicated nodes both advertise `LightdInfo.pqShieldedSupport`.
+    pub(crate) const fn pq_shielded_support(&self) -> bool {
         const _: () = assert!(
             IRONWOOD_OPAQUE_PAYLOAD_BYTES == 1_690,
-            "lightwallet-protocol#3 requires 1,690-byte Ironwood opaque payloads"
+            "lightwallet-protocol#6 requires 1,690-byte Ironwood opaque payloads"
         );
-        if !self.ironwood_payload_support {
-            return false;
-        }
-        if let Some(tip) = snapshot.durable_tip
-            && !blocks::durable_ironwood_payloads_covered(
-                self.nu9_activation_height(),
-                snapshot.durable_ironwood_payloads_through,
-                tip.height,
-            )
-        {
-            return false;
-        }
-        snapshot.volatile_head.is_empty() || snapshot.volatile_ironwood_payloads_complete
+        true
     }
 
     /// The first height on this network that can carry Ironwood actions, or `None` when NU6.3 is
@@ -360,12 +333,6 @@ impl CompactService {
     /// outputs, or `None` when NU8 is not scheduled.
     pub(crate) fn nu8_activation_height(&self) -> Option<u32> {
         NetworkUpgrade::Nu8.activation_height(&self.backend.network()).map(|height| height.0)
-    }
-
-    /// The first height on this network that can carry v7 `(4, 1)` `IronwoodJoinSplit` opaque
-    /// payloads, or `None` when NU9 is not scheduled.
-    pub(crate) fn nu9_activation_height(&self) -> Option<u32> {
-        NetworkUpgrade::Nu9.activation_height(&self.backend.network()).map(|height| height.0)
     }
 
     /// Answers `Ping`. Fails with `UNIMPLEMENTED` unless ping is enabled.

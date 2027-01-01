@@ -17,7 +17,9 @@ mod wire;
 pub use wire::WireError;
 
 /// The version of the manifest format. The JSON manifest of a snapshot and the Replicator
-/// `ManifestEntry` message use this version.
+/// `ManifestEntry` message use this version. Individual range blobs declare their own format in
+/// [`ManifestEntry::range_version`], so historical pre-JoinSplit ranges (`1`/`2`) and new
+/// self-contained ranges (`3`/`4`) coexist in one manifest.
 pub const MANIFEST_VERSION: u32 = 1;
 
 /// The maximum number of ranges in one verification epoch.

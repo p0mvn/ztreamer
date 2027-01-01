@@ -37,7 +37,6 @@ pub(crate) fn remote_config(dir: &Path, url: &str, replicate_from: &str) -> Daem
             metrics_listen: "127.0.0.1:9999".parse().unwrap(),
             ping_very_insecure: false,
             pq_compact_support: false,
-            ironwood_payload_support: false,
             limits: GrpcLimits::default(),
             caches: crate::CacheConfig::default(),
             readiness: ReadinessConfig { max_tip_age: None },

@@ -2,10 +2,7 @@
 //! encoded form, which the writer takes.
 
 use zakura_chain::block;
-use ztreamer_chain::{
-    codec::{CodecError, CompactBlockRecord, TreeSizes},
-    types::IronwoodBlockPayloads,
-};
+use ztreamer_chain::codec::{CodecError, CompactBlockRecord, TreeSizes};
 
 /// An ordered batch produced by
 /// [`OrderedBuilder::build_batch`](crate::ingest::OrderedBuilder::build_batch) for appending to
@@ -18,10 +15,6 @@ pub struct WriteBatch {
     /// the rest stored in `mutable_blocks`
     pub(crate) seal_through: Option<u32>,
     pub(crate) records: Vec<CompactBlockRecord>,
-    /// Uncompressed `(4, 1)` Ironwood payloads for blocks in this batch that contain them.
-    pub(crate) ironwood_payloads: Vec<IronwoodBlockPayloads>,
-    /// `true` iff every block in this batch came from a payload-complete parser.
-    pub(crate) ironwood_payloads_complete: bool,
 }
 
 impl WriteBatch {
@@ -71,8 +64,6 @@ impl WriteBatch {
             seal_through: self.seal_through,
             blocks,
             end_tree_sizes,
-            ironwood_payloads: self.ironwood_payloads,
-            ironwood_payloads_complete: self.ironwood_payloads_complete,
         })
     }
 }
@@ -86,10 +77,6 @@ pub struct EncodedBatch {
     pub(crate) blocks: Vec<EncodedBlock>,
     /// The tree sizes at the end of the last block.
     pub(crate) end_tree_sizes: TreeSizes,
-    /// Uncompressed `(4, 1)` Ironwood payloads for blocks in this batch that contain them.
-    pub(crate) ironwood_payloads: Vec<IronwoodBlockPayloads>,
-    /// `true` iff every block in this batch came from a payload-complete parser.
-    pub(crate) ironwood_payloads_complete: bool,
 }
 
 impl EncodedBatch {

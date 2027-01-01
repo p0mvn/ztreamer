@@ -1,42 +1,48 @@
 //! Versioned codecs for individual compact blocks and random-access 1,000-block ranges.
 
-mod ironwood_payloads;
-
-pub use ironwood_payloads::{
-    decode_ironwood_payloads, decode_ironwood_payloads_borrowed, encode_ironwood_payloads,
-    ironwood_payloads_encoded_size,
-};
-
-use std::fmt;
+mod range;
+mod reader;
 
 use prost::{Message, bytes::Bytes};
 use zakura_chain::block;
 use ztreamer_protocol::{EncodedCompactBlock, compact_bytes, proto};
 
+use self::reader::put_u32;
+pub use self::{
+    range::{
+        LEGACY_RANGE_FORMAT_VERSION, MAX_RANGE_BLOB_BYTES, RANGE_ENVELOPE_BYTES,
+        RANGE_FORMAT_VERSION, RANGE_SIZE, RangeDecoder, decode_range_record, encode_range,
+        encode_range_from_bytes, is_supported_range_version,
+    },
+    reader::{Reader, put_bytes, put_count, take_bool},
+};
 use crate::{
     epk_shift,
-    protobuf::{ACTION_BASE_FIELD_LEN, ACTION_SHIFTED_FIELD_LEN, ProtoLayout, TxFilter},
-    types::CompactTransaction,
+    protobuf::{
+        self, ACTION_BASE_FIELD_LEN, ACTION_SHIFTED_FIELD_LEN, IRONWOOD_OUTPUT_FIELD_LEN,
+        ProtoLayout, TxFilter,
+    },
+    types::{CompactTransaction, IRONWOOD_OPAQUE_PAYLOAD_BYTES},
 };
 
-/// The number of blocks in a sealed range.
-pub const RANGE_SIZE: u32 = 1_000;
-
-/// The format version of one block record. Records with shifted ephemeral keys (the `epk-shift`
-/// feature) are version 2.
-pub(crate) const BLOCK_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 2 } else { 1 };
-/// The format version of the packed range blobs that the index writes. Ranges of records with
-/// shifted ephemeral keys are version 2, so replicas and snapshots of the other format are
-/// refused.
-pub const RANGE_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 2 } else { 1 };
-/// The largest encoded compact block record.
+/// Legacy format version of pre-JoinSplit block records (73-byte envelope, no payload tail).
+/// Builds with `epk-shift` use version 2; plain builds use 1. Supported for reading historical
+/// sealed ranges (`range_version` 1/2) only.
+pub(crate) const LEGACY_BLOCK_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 2 } else { 1 };
+/// Uniform format version of one self-contained block record (compact protobuf plus contiguous
+/// Ironwood opaque payload tail). Builds with `epk-shift` use version 6; plain builds use 5
+/// (versions 1–2 predated JoinSplits; 3–4 were reserved by an unmerged sidecar layout).
+pub(crate) const BLOCK_FORMAT_VERSION: u8 = if epk_shift::ENABLED { 6 } else { 5 };
+/// Maximum encoded size of the block envelope plus compact protobuf payload.
 pub const MAX_RECORD_BYTES: usize = 2_000_000;
-/// Maximum combined ingest budget for one block: the compact record upper bound plus the
-/// `ironwood_payloads` sidecar row upper bound.
-pub const MAX_INGEST_BLOCK_BYTES: usize = 2 * MAX_RECORD_BYTES;
+/// Maximum encoded size of the contiguous `(4, 1)` Ironwood opaque payload tail for one block.
+pub const MAX_IRONWOOD_PAYLOAD_BYTES: usize = 2_000_000;
+/// Maximum combined stored size of one self-contained block record (compact section plus payload
+/// tail).
+pub const MAX_INGEST_BLOCK_BYTES: usize = MAX_RECORD_BYTES + MAX_IRONWOOD_PAYLOAD_BYTES;
 
-/// A conservative protobuf size of one Orchard or Ironwood action: 160 bytes, plus 34 for the
-/// tag, the length and the 32 bytes of a shifted ephemeral key.
+/// A conservative protobuf size of one Orchard or legacy Ironwood action: 160 bytes, plus 34 for
+/// the tag, the length and the 32 bytes of a shifted ephemeral key.
 const ACTION_SIZE_BOUND: u128 = if epk_shift::ENABLED { 194 } else { 160 };
 
 const _: () = assert!(
@@ -45,19 +51,13 @@ const _: () = assert!(
             as u128
 );
 
-const PROTOBUF_ENVELOPE_BYTES: usize = 1 + 2 * size_of::<u32>() + 2 * size_of::<block::Hash>();
-
-/// The bytes of a range before its offset table: the format version, the first and the last
-/// height, the previous hash of the first block, and the hash of the last block.
-pub const RANGE_ENVELOPE_BYTES: usize = 1 + 2 * size_of::<u32>() + 2 * size_of::<block::Hash>();
-
-/// A record that [`write_range`] can put into a range.
-trait RangeRecord {
-    /// The height, the hash, and the previous hash of the record.
-    fn id(&self) -> Result<(u32, block::Hash, block::Hash), CodecError>;
-    /// Writes the record encoding at the end of `bytes`.
-    fn write_to(&self, bytes: &mut Vec<u8>) -> Result<(), CodecError>;
-}
+/// Fixed header of a legacy pre-JoinSplit block record (73 bytes):
+/// `version (u8) | height (u32) | hash (32) | previous_hash (32) | compact_len (u32)`.
+const LEGACY_PROTOBUF_ENVELOPE_BYTES: usize =
+    1 + 2 * size_of::<u32>() + 2 * size_of::<block::Hash>();
+/// Fixed header before the compact protobuf payload and contiguous Ironwood payload tail:
+/// `version (u8) | height (u32) | hash (32) | previous_hash (32) | compact_len (u32) | payload_count (u32)`.
+const PROTOBUF_ENVELOPE_BYTES: usize = 1 + 3 * size_of::<u32>() + 2 * size_of::<block::Hash>();
 
 /// Owned record views: no LMDB transaction or mapped slice escapes a read call.
 pub trait StoredBlock: Sized {
@@ -79,8 +79,7 @@ pub struct RecordHeader {
 
 impl StoredBlock for RecordHeader {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let (height, hash, previous_hash, _) = protobuf_envelope(bytes)?;
-        Ok(Self { height, hash, previous_hash })
+        Ok(protobuf_envelope(bytes)?.header)
     }
 
     fn from_record(record: &CompactBlockRecord) -> Self {
@@ -129,7 +128,9 @@ struct CompactBlockTreeMeta {
 
 impl StoredBlock for RecordTreeMeta {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let (height, hash, previous_hash, payload) = protobuf_envelope(bytes)?;
+        let EncodedBlockRef {
+            header: RecordHeader { height, hash, previous_hash }, payload, ..
+        } = protobuf_envelope(bytes)?;
         let meta = CompactBlockTreeMeta::decode(payload).map_err(|_| CodecError::InvalidRecord)?;
         if meta.height != u64::from(height)
             || meta.hash.as_slice() != hash.0
@@ -172,20 +173,24 @@ impl StoredBlock for RecordTreeMeta {
     }
 }
 
-/// Borrowed view of a stored block record: its envelope header and protobuf payload slice.
+/// Borrowed view of a stored block record: its envelope header, canonical compact protobuf slice,
+/// and contiguous `1,690`-byte Ironwood opaque payload tail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EncodedBlockRef<'a> {
     /// Block height, hash, and parent hash from the record envelope.
     pub header: RecordHeader,
     /// Raw protobuf `CompactBlock` payload, without a length prefix.
     pub payload: &'a [u8],
+    /// Contiguous `payload_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES` opaque payloads in transaction,
+    /// JoinSplit, and output order.
+    pub ironwood_payloads: &'a [u8],
 }
 
 impl<'a> EncodedBlockRef<'a> {
-    /// Decodes the envelope of one stored block record without copying its protobuf payload.
+    /// Decodes the envelope framing of one stored block record without copying or validating the
+    /// contents of its protobuf payload or opaque payload tail.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, CodecError> {
-        let (height, hash, previous_hash, payload) = protobuf_envelope(bytes)?;
-        Ok(Self { header: RecordHeader { height, hash, previous_hash }, payload })
+        protobuf_envelope(bytes)
     }
 }
 
@@ -204,7 +209,9 @@ pub struct ProtobufBlockRecord(pub proto::CompactBlock);
 
 impl StoredBlock for ProtobufBlockRecord {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let (height, hash, previous_hash, payload) = protobuf_envelope(bytes)?;
+        let EncodedBlockRef {
+            header: RecordHeader { height, hash, previous_hash }, payload, ..
+        } = protobuf_envelope(bytes)?;
         let block = proto::CompactBlock::decode(payload).map_err(|_| CodecError::InvalidRecord)?;
         if block.height != u64::from(height)
             || block.hash != hash.0
@@ -238,7 +245,9 @@ impl StoredBlock for ProtobufBlockRecord {
 
 impl StoredBlock for EncodedBlockRecord {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let (height, hash, previous_hash, payload) = protobuf_envelope(bytes)?;
+        let EncodedBlockRef {
+            header: RecordHeader { height, hash, previous_hash }, payload, ..
+        } = protobuf_envelope(bytes)?;
         Ok(Self {
             height,
             hash,
@@ -360,7 +369,7 @@ pub enum CodecError {
 
 impl CompactBlockRecord {
     /// The note commitments that the block adds to each tree: its Sapling outputs, its Orchard
-    /// actions, and its Ironwood actions. A count above `u32::MAX` saturates.
+    /// actions, and its Ironwood outputs. A count above `u32::MAX` saturates.
     pub fn additions(&self) -> TreeSizes {
         let count = |len: fn(&CompactTransaction) -> usize| {
             u32::try_from(self.transactions.iter().map(len).sum::<usize>()).unwrap_or(u32::MAX)
@@ -368,71 +377,225 @@ impl CompactBlockRecord {
         TreeSizes {
             sapling: count(|tx| tx.sapling_outputs.len()),
             orchard: count(|tx| tx.orchard_actions.len()),
-            ironwood: count(|tx| tx.ironwood_actions.len()),
+            ironwood: count(|tx| tx.ironwood_outputs().count()),
         }
     }
 
+    /// Total number of direct variant-1 Ironwood JoinSplit outputs (and opaque payloads) across
+    /// all transactions in this block.
+    pub fn ironwood_payload_count(&self) -> usize {
+        self.transactions.iter().map(CompactTransaction::ironwood_join_split_output_count).sum()
+    }
+
+    /// Converts this record to a [`proto::CompactBlock`] without response-only inline opaque
+    /// payloads (`ironwood_opaque_payloads_included` is `false`).
+    pub fn to_proto(&self) -> proto::CompactBlock {
+        protobuf::to_proto(self)
+    }
+
+    /// Encodes this record into its canonical self-contained storage bytes (envelope, compact
+    /// protobuf payload, and contiguous Ironwood opaque payload tail).
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
         let mut bytes = Vec::new();
         self.encode_into(&mut bytes)?;
         Ok(bytes)
     }
 
-    /// Checks the rules that a stored record must obey and that the protobuf decode does not
-    /// check: each compact transaction must contain shielded data, as emitted by the parser.
+    /// Checks the rules that a stored record must obey and that protobuf decoding alone does not
+    /// enforce: each compact transaction must contain shielded data, every Ironwood bundle must
+    /// satisfy its shape invariants, and plain builds must not carry `epk-shift` keys.
     pub fn check(&self) -> Result<(), CodecError> {
-        if self.transactions.iter().any(|tx| !tx.has_payload()) {
-            return Err(CodecError::InvalidRecord);
+        for tx in &self.transactions {
+            if !tx.has_payload() {
+                return Err(CodecError::InvalidRecord);
+            }
+            if !epk_shift::ENABLED
+                && (tx.orchard_actions.iter().any(|a| a.ephemeral_key_shifted.is_some())
+                    || tx
+                        .legacy_ironwood_actions()
+                        .iter()
+                        .any(|a| a.ephemeral_key_shifted.is_some()))
+            {
+                return Err(CodecError::InvalidRecord);
+            }
+            if let Some(bundle) = &tx.ironwood {
+                bundle.check()?;
+            }
         }
         Ok(())
     }
 
-    fn encode_into(&self, bytes: &mut Vec<u8>) -> Result<(), CodecError> {
+    /// Validates both structural invariants ([`Self::check`]) and the durable compact, payload,
+    /// and combined record size ceilings without allocating an encoded buffer.
+    pub fn check_record_bounds(&self) -> Result<(), CodecError> {
         self.check()?;
-        let layout = ProtoLayout::measure(self, TxFilter::All);
-        let len = layout.payload_len();
-        if len.checked_add(PROTOBUF_ENVELOPE_BYTES).is_none_or(|len| len > MAX_RECORD_BYTES) {
+        let compact_len = ProtoLayout::measure(self, TxFilter::All).payload_len();
+        self.check_section_lengths(compact_len)?;
+        Ok(())
+    }
+
+    fn check_section_lengths(&self, compact_len: usize) -> Result<(u32, usize, usize), CodecError> {
+        if compact_len.checked_add(PROTOBUF_ENVELOPE_BYTES).is_none_or(|n| n > MAX_RECORD_BYTES) {
             return Err(CodecError::Length);
         }
-        bytes.reserve(PROTOBUF_ENVELOPE_BYTES + len);
-        bytes.push(BLOCK_FORMAT_VERSION);
+        let payload_count = self.ironwood_payload_count();
+        let payload_count_u32 = u32::try_from(payload_count).map_err(|_| CodecError::Length)?;
+        let payload_bytes = payload_count
+            .checked_mul(IRONWOOD_OPAQUE_PAYLOAD_BYTES)
+            .filter(|&n| n <= MAX_IRONWOOD_PAYLOAD_BYTES)
+            .ok_or(CodecError::Length)?;
+        let total = PROTOBUF_ENVELOPE_BYTES
+            .checked_add(compact_len)
+            .and_then(|n| n.checked_add(payload_bytes))
+            .filter(|&n| n <= MAX_INGEST_BLOCK_BYTES)
+            .ok_or(CodecError::Length)?;
+        Ok((payload_count_u32, payload_bytes, total))
+    }
+
+    /// Appends the canonical storage encoding of this record matching `range_version` (`1`/`2`
+    /// legacy pre-JoinSplit format or `3`/`4` self-contained JoinSplit format) to `bytes`.
+    pub fn encode_for_range_version(
+        &self,
+        range_version: u8,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        if range_version == RANGE_FORMAT_VERSION {
+            self.encode_into(bytes)
+        } else if range_version == LEGACY_RANGE_FORMAT_VERSION {
+            self.encode_legacy_into(bytes)
+        } else {
+            Err(CodecError::Version { kind: "range", version: range_version })
+        }
+    }
+
+    fn encode_legacy_into(&self, bytes: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.check()?;
+        if self.ironwood_payload_count() > 0
+            || self.transactions.iter().any(|tx| tx.ironwood_bundle_variant() != 0)
+        {
+            return Err(CodecError::InvalidRecord);
+        }
+        let layout = ProtoLayout::measure(self, TxFilter::All);
+        let compact_len = layout.payload_len();
+        let total = LEGACY_PROTOBUF_ENVELOPE_BYTES
+            .checked_add(compact_len)
+            .filter(|&n| n <= MAX_RECORD_BYTES)
+            .ok_or(CodecError::Length)?;
+        bytes.reserve(total);
+        bytes.push(LEGACY_BLOCK_FORMAT_VERSION);
         put_u32(bytes, self.height);
         bytes.extend_from_slice(&self.hash.0);
         bytes.extend_from_slice(&self.previous_hash.0);
-        put_u32(bytes, len as u32);
+        put_u32(bytes, compact_len as u32);
         layout.encode_into(bytes);
         Ok(())
     }
 
-    /// An upper bound of the encoded size of a record with `transactions`.
+    /// Appends the canonical self-contained storage encoding of this record to `bytes`.
+    pub fn encode_into(&self, bytes: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.check()?;
+        let layout = ProtoLayout::measure(self, TxFilter::All);
+        let compact_len = layout.payload_len();
+        let (payload_count_u32, payload_bytes, total) = self.check_section_lengths(compact_len)?;
+        bytes.reserve(total);
+        bytes.push(BLOCK_FORMAT_VERSION);
+        put_u32(bytes, self.height);
+        bytes.extend_from_slice(&self.hash.0);
+        bytes.extend_from_slice(&self.previous_hash.0);
+        put_u32(bytes, compact_len as u32);
+        put_u32(bytes, payload_count_u32);
+        layout.encode_into(bytes);
+        let tail_start = bytes.len();
+        self.append_ironwood_payloads(bytes);
+        debug_assert_eq!(bytes.len() - tail_start, payload_bytes);
+        Ok(())
+    }
+
+    /// Encodes the shielded-only compact protobuf payload into `compact` and (when
+    /// `include_payloads` is true) the contiguous `1,690`-byte Ironwood payload tail into
+    /// `payloads`, clearing both buffers first so volatile serving reuses scratch memory.
+    pub fn encode_wire_parts(
+        &self,
+        include_payloads: bool,
+        compact: &mut Vec<u8>,
+        payloads: &mut Vec<u8>,
+    ) {
+        compact.clear();
+        let layout = ProtoLayout::measure(self, TxFilter::ShieldedOnly);
+        compact.reserve(layout.payload_len());
+        layout.encode_into(compact);
+        payloads.clear();
+        if include_payloads {
+            payloads.reserve(self.ironwood_payload_count() * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
+            self.append_ironwood_payloads(payloads);
+        }
+    }
+
+    fn append_ironwood_payloads(&self, bytes: &mut Vec<u8>) {
+        for tx in &self.transactions {
+            for split in tx.ironwood_join_splits() {
+                for output in &split.outputs {
+                    bytes.extend_from_slice(output.opaque_payload.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// An upper bound of the encoded size of a self-contained record with `transactions`
+    /// (compact envelope + protobuf + contiguous Ironwood opaque payload tail).
     pub fn encoded_size_bound(transactions: &[CompactTransaction]) -> Result<usize, CodecError> {
         // Conservative protobuf sizes, including tags/lengths and maximum varints.
-        // u128 keeps count arithmetic safe before enforcing the record limit.
-        let size = 192
+        // u128 keeps count arithmetic safe before enforcing each section ceiling.
+        let compact_size = 192u128
             + transactions
                 .iter()
                 .map(|tx| {
                     64 + 36 * tx.sapling_spends.len() as u128
                         + 34 * tx.orchard_spend_nullifiers.len() as u128
-                        + 34 * tx.ironwood_spend_nullifiers.len() as u128
                         + 128 * tx.sapling_outputs.len() as u128
                         + ACTION_SIZE_BOUND * tx.orchard_actions.len() as u128
-                        + ACTION_SIZE_BOUND * tx.ironwood_actions.len() as u128
+                        + ACTION_SIZE_BOUND * tx.legacy_ironwood_actions().len() as u128
+                        + tx.ironwood_join_splits()
+                            .iter()
+                            .map(|r| {
+                                8 + 34 * r.nullifiers.len() as u128
+                                    + IRONWOOD_OUTPUT_FIELD_LEN as u128 * r.outputs.len() as u128
+                            })
+                            .sum::<u128>()
                         + 6
                 })
                 .sum::<u128>();
-        usize::try_from(size)
+        let compact = usize::try_from(compact_size)
             .ok()
-            .filter(|size| *size <= MAX_RECORD_BYTES)
+            .filter(|&size| size <= MAX_RECORD_BYTES)
+            .ok_or(CodecError::Length)?;
+        let payload_count: u128 =
+            transactions.iter().map(|tx| tx.ironwood_join_split_output_count() as u128).sum();
+        let payload_size = payload_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES as u128;
+        let payloads = usize::try_from(payload_size)
+            .ok()
+            .filter(|&size| size <= MAX_IRONWOOD_PAYLOAD_BYTES)
+            .ok_or(CodecError::Length)?;
+        compact
+            .checked_add(payloads)
+            .filter(|&size| size <= MAX_INGEST_BLOCK_BYTES)
             .ok_or(CodecError::Length)
     }
 
+    /// Decodes a self-contained storage record and validates envelope consistency, bundle shapes,
+    /// and exact payload tail exhaustion. Decoding alone does not guarantee byte-for-byte
+    /// canonical protobuf encoding (Prost ignores unknown fields); untrusted ranges must also
+    /// compare [`Self::encode_into`] against the stored bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let (height, hash, previous_hash, payload) = protobuf_envelope(bytes)?;
+        let EncodedBlockRef {
+            header: RecordHeader { height, hash, previous_hash },
+            payload,
+            ironwood_payloads,
+        } = protobuf_envelope(bytes)?;
         // Bytes fields share this owned buffer while decoding.
         let block = compact_bytes::CompactBlock::decode(Bytes::copy_from_slice(payload))
             .map_err(|_| CodecError::InvalidRecord)?;
-        let record = Self::from_proto(block)?;
+        let record = protobuf::from_proto(block, ironwood_payloads)?;
         if record.height != height || record.hash != hash || record.previous_hash != previous_hash {
             return Err(CodecError::InvalidRecord);
         }
@@ -440,390 +603,53 @@ impl CompactBlockRecord {
     }
 }
 
-fn protobuf_envelope(bytes: &[u8]) -> Result<(u32, block::Hash, block::Hash, &[u8]), CodecError> {
-    if bytes.len() > MAX_RECORD_BYTES {
+pub(crate) fn block_format_version(bytes: &[u8]) -> Result<u8, CodecError> {
+    bytes.first().copied().ok_or(CodecError::Truncated)
+}
+
+pub(crate) fn protobuf_envelope(bytes: &[u8]) -> Result<EncodedBlockRef<'_>, CodecError> {
+    if bytes.len() > MAX_INGEST_BLOCK_BYTES {
         return Err(CodecError::Length);
     }
     let mut reader = Reader::new(bytes);
-    if reader.u8()? != BLOCK_FORMAT_VERSION {
-        return Err(CodecError::InvalidRecord);
-    }
+    let version = reader.u8()?;
     let height = reader.u32()?;
     let hash = block::Hash(reader.array()?);
     let previous_hash = block::Hash(reader.array()?);
-    let len = reader.count()?;
-    let payload = reader.take(len)?;
-    reader.finish().map_err(|_| CodecError::InvalidRecord)?;
-    Ok((height, hash, previous_hash, payload))
-}
-
-pub fn encode_range(records: &[CompactBlockRecord]) -> Result<Vec<u8>, CodecError> {
-    // Allocate only the fixed envelope. Do not read every record to calculate the size.
-    write_range(records, 0)
-}
-
-/// Puts encoded block records (as stored in `mutable_blocks`) into a range. It does not decode
-/// the records. It reads only the envelope of each record to check the height sequence.
-pub fn encode_range_from_bytes(parts: &[&[u8]]) -> Result<Vec<u8>, CodecError> {
-    let body_len = parts.iter().try_fold(0usize, |len, part| {
-        len.checked_add(size_of::<u32>() + part.len()).ok_or(CodecError::Length)
-    })?;
-    write_range(parts, body_len)
-}
-
-impl RangeRecord for CompactBlockRecord {
-    fn id(&self) -> Result<(u32, block::Hash, block::Hash), CodecError> {
-        Ok((self.height, self.hash, self.previous_hash))
-    }
-
-    fn write_to(&self, bytes: &mut Vec<u8>) -> Result<(), CodecError> {
-        self.encode_into(bytes)
-    }
-}
-
-/// The bytes of a `mutable_blocks` row. They are already the record encoding.
-impl RangeRecord for &[u8] {
-    fn id(&self) -> Result<(u32, block::Hash, block::Hash), CodecError> {
-        protobuf_envelope(self)
-            .map(|(height, hash, previous_hash, _)| (height, hash, previous_hash))
-    }
-
-    fn write_to(&self, bytes: &mut Vec<u8>) -> Result<(), CodecError> {
-        bytes.extend_from_slice(self);
-        Ok(())
-    }
-}
-
-/// Checks that `records` are one aligned range with a correct hash chain. Then it writes the
-/// envelope, the offset table, and each record with its length, in one pass.
-///
-/// An aligned range holds exactly [`RANGE_SIZE`] blocks, and its first height is a multiple of
-/// [`RANGE_SIZE`]. With `RANGE_SIZE = 1000`, the range that starts at 2,000 holds heights
-/// 2,000 to 2,999 and no other heights. Each block must be the child of the block before it:
-///
-/// ```text
-/// records[0]    height 2000  previous_hash = P (the parent of the range, outside it)
-/// records[1]    height 2001  previous_hash = hash of records[0]
-/// ...
-/// records[999]  height 2999  previous_hash = hash of records[998], hash = H
-/// ```
-///
-/// The range then stores P and H in its envelope. A reader can check that two ranges connect
-/// without decoding a record. The checks below are in this order: the count, the start
-/// height, then for each next record the height + 1 and the link to the previous hash.
-///
-/// The output bytes (all integers are big-endian `u32`):
-///
-/// ```text
-/// version (u8) | first height | last height | P (32 bytes) | H (32 bytes)
-/// offsets: RANGE_SIZE + 1 values. Each is a position in the body, from the body start.
-///          offsets[i] is where record i starts. offsets[RANGE_SIZE] is the body length.
-/// body:    for each record: length | record bytes
-/// ```
-///
-/// The function writes an offset and a length before it knows them, so it writes zeros first
-/// and sets the values after it writes each record. `body_len` is only the capacity hint for
-/// the body. It can be zero.
-fn write_range<R: RangeRecord>(records: &[R], body_len: usize) -> Result<Vec<u8>, CodecError> {
-    if records.len() != RANGE_SIZE as usize {
-        return Err(CodecError::InvalidRange);
-    }
-    let (first_height, mut last_hash, first_previous_hash) = records[0].id()?;
-    // The range must start at a range boundary: 0, 1000, 2000, ...
-    if !first_height.is_multiple_of(RANGE_SIZE) {
-        return Err(CodecError::InvalidRange);
-    }
-    let mut last_height = first_height;
-    // Each record must have the next height and point to the hash of the record before it.
-    for record in &records[1..] {
-        let (height, hash, previous_hash) = record.id()?;
-        if last_height.checked_add(1) != Some(height) || previous_hash != last_hash {
-            return Err(CodecError::InvalidRange);
-        }
-        (last_height, last_hash) = (height, hash);
-    }
-
-    // offset table size is (number of records + 1) * 4 bytes
-    let offsets_len = records
-        .len()
-        .checked_add(1)
-        .and_then(|len| len.checked_mul(size_of::<u32>()))
-        .ok_or(CodecError::Length)?;
-    let capacity = RANGE_ENVELOPE_BYTES
-        .checked_add(offsets_len)
-        .and_then(|len| len.checked_add(body_len))
-        .ok_or(CodecError::Length)?;
-    let mut bytes = Vec::with_capacity(capacity);
-    bytes.push(RANGE_FORMAT_VERSION);
-    put_u32(&mut bytes, first_height);
-    put_u32(&mut bytes, last_height);
-    bytes.extend_from_slice(&first_previous_hash.0);
-    bytes.extend_from_slice(&last_hash.0);
-    // reserve offset table
-    let offsets_start = bytes.len();
-    bytes.resize(offsets_start + offsets_len, 0);
-    let body_start = bytes.len();
-
-    // serialize directly into final buffer
-    for (index, record) in records.iter().enumerate() {
-        let offset = bytes.len() - body_start;
-        set_u32(&mut bytes, offsets_start + index * size_of::<u32>(), offset)?;
-        let length_offset = bytes.len();
-        put_u32(&mut bytes, 0);
-        let record_start = bytes.len();
-        record.write_to(&mut bytes)?;
-        // after serializing, backpatch the length field
-        let record_len = bytes.len() - record_start;
-        set_u32(&mut bytes, length_offset, record_len)?;
-    }
-    // write the 1001st offset to mark end of the body
-    let final_offset = bytes.len() - body_start;
-    set_u32(&mut bytes, offsets_start + records.len() * size_of::<u32>(), final_offset)?;
-    Ok(bytes)
-}
-
-pub fn decode_range_record(bytes: &[u8], index: usize) -> Result<CompactBlockRecord, CodecError> {
-    RangeDecoder::new(bytes)?.record(index)
-}
-
-/// Parses a range envelope once, then decodes selected records without allocating an offset table.
-///
-/// When constructed with [`RangeDecoder::new_trusted`], interior entries of `offsets` are
-/// unvalidated and may be out of order or out of bounds for `body`. Every accessor on
-/// `RangeDecoder` MUST therefore slice `body` via `.get(..)` and never via unchecked indexing.
-pub struct RangeDecoder<'a> {
-    start: u32,
-    first_previous_hash: block::Hash,
-    terminal_hash: block::Hash,
-    /// `RANGE_SIZE + 1` big-endian `u32` offsets into `body`; interior entries are unvalidated
-    /// under [`RangeDecoder::new_trusted`].
-    offsets: &'a [u8],
-    body: &'a [u8],
-}
-
-impl<'a> RangeDecoder<'a> {
-    /// Reads the envelope and validates the full offset table of a range written by
-    /// [`encode_range`].
-    pub fn new(bytes: &'a [u8]) -> Result<Self, CodecError> {
-        let decoder = Self::new_trusted(bytes)?;
-        decoder
-            .offsets
-            .as_chunks::<{ size_of::<u32>() }>()
-            .0
-            .iter()
-            .map(|chunk| u32::from_be_bytes(*chunk))
-            .is_sorted()
-            .then_some(decoder)
-            .ok_or(CodecError::Length)
-    }
-
-    /// Reads the envelope and endpoint offsets of an already-validated range in O(1), without
-    /// scanning interior entries in its offset table.
-    ///
-    /// # Trust contract
-    ///
-    /// Use this only for bytes this process wrote or already validated with [`Self::new`]; use
-    /// [`Self::new`] for untrusted or newly imported bytes.
-    ///
-    /// Interior offsets (`1..RANGE_SIZE`) are unvalidated at construction time, so every accessor
-    /// on `RangeDecoder` (such as [`Self::record_as`]) MUST slice `self.body` via `.get(..)` and
-    /// never via unchecked indexing. Because interior offsets are checked lazily per read rather
-    /// than upfront, a corrupted offset table under `new_trusted` is detected only when an
-    /// affected record is read and may surface as [`CodecError::Length`], [`CodecError::Truncated`],
-    /// [`CodecError::TrailingBytes`], [`CodecError::InvalidRecord`], or [`CodecError::InvalidRange`]
-    /// depending on the mis-framed slice, whereas [`Self::new`] always rejects non-monotonic
-    /// tables upfront with [`CodecError::Length`].
-    pub fn new_trusted(bytes: &'a [u8]) -> Result<Self, CodecError> {
-        let mut reader = Reader::new(bytes);
-        let version = reader.u8()?;
-        if version != RANGE_FORMAT_VERSION {
-            return Err(CodecError::Version { kind: "range", version });
-        }
-        let start = reader.u32()?;
-        let end = reader.u32()?;
-        let first_previous_hash = block::Hash(reader.array()?);
-        let terminal_hash = block::Hash(reader.array()?);
-        if !start.is_multiple_of(RANGE_SIZE) || start.checked_add(RANGE_SIZE - 1) != Some(end) {
-            return Err(CodecError::InvalidRange);
-        }
-
-        let offsets = reader.take((RANGE_SIZE as usize + 1) * size_of::<u32>())?;
-        let body = reader.take(reader.remaining())?;
-        let decoder = Self { start, first_previous_hash, terminal_hash, offsets, body };
-        if decoder.offset(0) != 0 || decoder.offset(RANGE_SIZE as usize) != body.len() {
+    let compact_len = reader.count()?;
+    if version == BLOCK_FORMAT_VERSION {
+        if compact_len.checked_add(PROTOBUF_ENVELOPE_BYTES).is_none_or(|n| n > MAX_RECORD_BYTES) {
             return Err(CodecError::Length);
         }
-        Ok(decoder)
-    }
-
-    /// The first height of the range.
-    pub const fn start(&self) -> u32 {
-        self.start
-    }
-
-    /// Decodes record `index` of the range. Checks that its height is the range start plus
-    /// `index`, and that the first and the last record agree with the hashes in the envelope.
-    pub fn record(&self, index: usize) -> Result<CompactBlockRecord, CodecError> {
-        self.record_as(index)
-    }
-
-    /// The record at `index` of the range, as `T`.
-    pub fn record_as<T: StoredBlock>(&self, index: usize) -> Result<T, CodecError> {
-        let record = T::decode(self.record_bytes(index)?)?;
-        self.check_record(
-            index,
-            RecordHeader {
-                height: record.height(),
-                hash: record.hash(),
-                previous_hash: record.previous_hash(),
-            },
-        )?;
-        Ok(record)
-    }
-
-    /// Borrows the encoded record at `index` of the range without copying its protobuf payload.
-    pub fn record_ref(&self, index: usize) -> Result<EncodedBlockRef<'a>, CodecError> {
-        let record = EncodedBlockRef::decode(self.record_bytes(index)?)?;
-        self.check_record(index, record.header)?;
-        Ok(record)
-    }
-
-    fn record_bytes(&self, index: usize) -> Result<&'a [u8], CodecError> {
-        if index >= RANGE_SIZE as usize {
-            return Err(CodecError::RangeIndex);
-        }
-        let envelope =
-            self.body.get(self.offset(index)..self.offset(index + 1)).ok_or(CodecError::Length)?;
-        let mut envelope = Reader::new(envelope);
-        let record_len = envelope.count()?;
-        let bytes = envelope.take(record_len)?;
-        envelope.finish()?;
-        Ok(bytes)
-    }
-
-    fn check_record(&self, index: usize, header: RecordHeader) -> Result<(), CodecError> {
-        if self.start.checked_add(index as u32) != Some(header.height)
-            || (index == 0 && header.previous_hash != self.first_previous_hash)
-            || (index + 1 == RANGE_SIZE as usize && header.hash != self.terminal_hash)
+        let payload_count = reader.count()?;
+        let payload_bytes = payload_count
+            .checked_mul(IRONWOOD_OPAQUE_PAYLOAD_BYTES)
+            .filter(|&n| n <= MAX_IRONWOOD_PAYLOAD_BYTES)
+            .ok_or(CodecError::Length)?;
+        let payload = reader.take(compact_len)?;
+        let ironwood_payloads = reader.take(payload_bytes)?;
+        reader.finish().map_err(|_| CodecError::InvalidRecord)?;
+        Ok(EncodedBlockRef {
+            header: RecordHeader { height, hash, previous_hash },
+            payload,
+            ironwood_payloads,
+        })
+    } else if version == LEGACY_BLOCK_FORMAT_VERSION {
+        if compact_len
+            .checked_add(LEGACY_PROTOBUF_ENVELOPE_BYTES)
+            .is_none_or(|n| n > MAX_RECORD_BYTES)
         {
-            return Err(CodecError::InvalidRange);
+            return Err(CodecError::Length);
         }
-        Ok(())
-    }
-
-    /// Reads offset table entry `index` (`0..=RANGE_SIZE`).
-    ///
-    /// Interior entries are unvalidated under [`Self::new_trusted`]: callers MUST slice
-    /// `self.body` via `.get(..)` and never via unchecked indexing.
-    fn offset(&self, index: usize) -> usize {
-        let start = index * size_of::<u32>();
-        u32::from_be_bytes(
-            self.offsets[start..start + size_of::<u32>()]
-                .try_into()
-                .expect("offset table width was checked"),
-        ) as usize
-    }
-}
-
-impl fmt::Debug for RangeDecoder<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RangeDecoder")
-            .field("start", &self.start)
-            .field("first_previous_hash", &self.first_previous_hash)
-            .field("terminal_hash", &self.terminal_hash)
-            .field("body_len", &self.body.len())
-            .finish_non_exhaustive()
-    }
-}
-
-fn put_u32(bytes: &mut Vec<u8>, value: u32) {
-    bytes.extend_from_slice(&value.to_be_bytes());
-}
-
-fn set_u32(bytes: &mut [u8], offset: usize, value: usize) -> Result<(), CodecError> {
-    bytes[offset..offset + size_of::<u32>()]
-        .copy_from_slice(&u32::try_from(value).map_err(|_| CodecError::Length)?.to_be_bytes());
-    Ok(())
-}
-
-/// Writes `count` as a big-endian `u32`.
-pub fn put_count(bytes: &mut Vec<u8>, count: usize) {
-    let count = u32::try_from(count).expect("range metadata lists are far below u32::MAX items");
-    bytes.extend_from_slice(&count.to_be_bytes());
-}
-
-/// Writes the length of `value` with [`put_count`], then `value`.
-pub fn put_bytes(bytes: &mut Vec<u8>, value: &[u8]) {
-    put_count(bytes, value.len());
-    bytes.extend_from_slice(value);
-}
-
-/// Reads a flag byte: 0 or 1. Another value is [`CodecError::InvalidRecord`].
-pub fn take_bool(reader: &mut Reader<'_>) -> Result<bool, CodecError> {
-    match reader.u8()? {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(CodecError::InvalidRecord),
-    }
-}
-
-/// A cursor over an encoded value. Every read is bounds-checked; a short value is
-/// [`CodecError::Truncated`].
-#[derive(Debug)]
-pub struct Reader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-
-impl<'a> Reader<'a> {
-    pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
-    }
-
-    const fn remaining(&self) -> usize {
-        self.bytes.len() - self.offset
-    }
-
-    pub fn take(&mut self, len: usize) -> Result<&'a [u8], CodecError> {
-        let end = self.offset.checked_add(len).ok_or(CodecError::Length)?;
-        let value = self.bytes.get(self.offset..end).ok_or(CodecError::Truncated)?;
-        self.offset = end;
-        Ok(value)
-    }
-
-    pub fn array<const N: usize>(&mut self) -> Result<[u8; N], CodecError> {
-        Ok(self.take(N)?.try_into().expect("length was checked"))
-    }
-
-    pub fn u8(&mut self) -> Result<u8, CodecError> {
-        Ok(self.array::<1>()?[0])
-    }
-
-    pub fn u16(&mut self) -> Result<u16, CodecError> {
-        Ok(u16::from_be_bytes(self.array()?))
-    }
-
-    pub fn u32(&mut self) -> Result<u32, CodecError> {
-        Ok(u32::from_be_bytes(self.array()?))
-    }
-
-    pub fn u64(&mut self) -> Result<u64, CodecError> {
-        Ok(u64::from_be_bytes(self.array()?))
-    }
-
-    /// Reads a count or a length that [`put_count`] wrote: a big-endian `u32`.
-    pub fn count(&mut self) -> Result<usize, CodecError> {
-        Ok(self.u32()? as usize)
-    }
-
-    /// Reads a `u32` length and that many bytes.
-    pub fn bytes(&mut self) -> Result<&'a [u8], CodecError> {
-        let len = self.count()?;
-        self.take(len)
-    }
-
-    pub const fn finish(self) -> Result<(), CodecError> {
-        if self.remaining() == 0 { Ok(()) } else { Err(CodecError::TrailingBytes) }
+        let payload = reader.take(compact_len)?;
+        reader.finish().map_err(|_| CodecError::InvalidRecord)?;
+        Ok(EncodedBlockRef {
+            header: RecordHeader { height, hash, previous_hash },
+            payload,
+            ironwood_payloads: &[],
+        })
+    } else {
+        Err(CodecError::InvalidRecord)
     }
 }
 

@@ -1,14 +1,15 @@
 //! Compact block and transaction types produced by the parser and stored by the index.
 
-use std::io;
+use std::{fmt, io};
 
 use zakura_chain::{
     block::{self, Block, BlockRef},
     serialization::{SerializationError, ZcashSerialize as _},
     transaction,
 };
+use zcash_primitives::transaction::v7::ironwood_joinsplit::JoinSplitShape;
 
-use crate::codec::{CodecError, CompactBlockRecord, TreeSizes, ironwood_payloads_encoded_size};
+use crate::codec::{CodecError, CompactBlockRecord, TreeSizes};
 
 /// Fixed byte length of each opaque payload entry in a v7 `(4, 1)` `IronwoodJoinSplit` bundle.
 ///
@@ -23,70 +24,49 @@ pub type EphemeralKey = [u8; 32];
 /// The first 52 bytes of a shielded output ciphertext, as the compact format keeps them.
 pub type Ciphertext = [u8; 52];
 
-/// Opaque per-output payloads for one v7 `(4, 1)` `IronwoodJoinSplit` transaction, stored
-/// uncompressed in the `ironwood_payloads` LMDB table.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IronwoodTxPayloads {
-    /// Transaction index within the block (`CompactTx.index`).
-    pub tx_index: u64,
-    /// Number of outputs (and payload entries) in the `(4, 1)` bundle.
-    pub action_count: u32,
-    /// Fixed per-output payload length (`IRONWOOD_OPAQUE_PAYLOAD_BYTES`).
-    pub payload_len: u16,
-    /// Concatenated `action_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES` raw payload bytes.
-    pub raw_bytes: Vec<u8>,
-}
+/// Fixed-width `1,690`-byte opaque payload bound to one v7 `(4, 1)` Ironwood JoinSplit output.
+///
+/// Storing the payload directly on [`CompactIronwoodOutput`] guarantees by construction that every
+/// direct JoinSplit output carries its complete payload across parsing, storage, replication, and
+/// serving.
+#[derive(Clone, Eq, PartialEq)]
+pub struct IronwoodOpaquePayload([u8; IRONWOOD_OPAQUE_PAYLOAD_BYTES]);
 
-/// Borrowed view of one v7 `(4, 1)` `IronwoodJoinSplit` transaction's opaque payloads, referencing
-/// either an LMDB slice or an in-memory [`IronwoodTxPayloads`] without copying payload bytes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IronwoodTxPayloadsRef<'a> {
-    /// Transaction index within the block (`CompactTx.index`).
-    pub tx_index: u64,
-    /// Number of outputs (and payload entries) in the `(4, 1)` bundle.
-    pub action_count: u32,
-    /// Fixed per-output payload length (`IRONWOOD_OPAQUE_PAYLOAD_BYTES`).
-    pub payload_len: u16,
-    /// Concatenated `action_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES` raw payload bytes.
-    pub raw_bytes: &'a [u8],
-}
-
-impl IronwoodTxPayloads {
-    /// Borrows this entry without copying its payload bytes.
-    pub fn as_ref(&self) -> IronwoodTxPayloadsRef<'_> {
-        IronwoodTxPayloadsRef {
-            tx_index: self.tx_index,
-            action_count: self.action_count,
-            payload_len: self.payload_len,
-            raw_bytes: &self.raw_bytes,
-        }
+impl IronwoodOpaquePayload {
+    /// Constructs a payload from a fixed-width array.
+    pub const fn new(bytes: [u8; IRONWOOD_OPAQUE_PAYLOAD_BYTES]) -> Self {
+        Self(bytes)
     }
 
-    /// Expands this compact representation into `action_count` fixed-size per-output vectors,
-    /// validating that `payload_len == IRONWOOD_OPAQUE_PAYLOAD_BYTES` and
-    /// `raw_bytes.len() == action_count * IRONWOOD_OPAQUE_PAYLOAD_BYTES` without silent truncation.
-    pub fn try_to_vec_of_bytes(&self) -> Result<Vec<Vec<u8>>, CodecError> {
-        let len = usize::from(self.payload_len);
-        if len != IRONWOOD_OPAQUE_PAYLOAD_BYTES || self.action_count == 0 {
-            return Err(CodecError::InvalidRecord);
-        }
-        let count = self.action_count as usize;
-        let expected_len = count.checked_mul(len).ok_or(CodecError::Length)?;
-        if self.raw_bytes.len() != expected_len {
-            return Err(CodecError::InvalidRecord);
-        }
-        Ok(self.raw_bytes.chunks_exact(len).map(<[u8]>::to_vec).collect())
+    /// Constructs a payload filled with `byte`. Useful in deterministic fixtures and tests.
+    pub const fn filled(byte: u8) -> Self {
+        Self([byte; IRONWOOD_OPAQUE_PAYLOAD_BYTES])
+    }
+
+    /// Constructs a payload from `bytes`, returning `None` if its length is not
+    /// [`IRONWOOD_OPAQUE_PAYLOAD_BYTES`].
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        bytes.try_into().ok().map(Self)
+    }
+
+    /// Borrows the `1,690` raw payload bytes.
+    pub const fn as_bytes(&self) -> &[u8; IRONWOOD_OPAQUE_PAYLOAD_BYTES] {
+        &self.0
     }
 }
 
-/// All v7 `(4, 1)` `IronwoodJoinSplit` opaque payloads for one block, in strictly increasing
-/// `tx_index` order.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct IronwoodBlockPayloads {
-    /// Height of the block holding these payloads.
-    pub height: u32,
-    /// Non-empty list of `(4, 1)` transaction payloads in this block.
-    pub entries: Vec<IronwoodTxPayloads>,
+impl fmt::Debug for IronwoodOpaquePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "IronwoodOpaquePayload({} bytes, {:02x}{:02x}..{:02x}{:02x})",
+            IRONWOOD_OPAQUE_PAYLOAD_BYTES,
+            self.0[0],
+            self.0[1],
+            self.0[IRONWOOD_OPAQUE_PAYLOAD_BYTES - 2],
+            self.0[IRONWOOD_OPAQUE_PAYLOAD_BYTES - 1],
+        )
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -200,6 +180,71 @@ pub struct CompactShieldedAction {
     pub ciphertext: Ciphertext,
 }
 
+/// One compact encrypted output inside a v7 `(4, 1)` Ironwood JoinSplit together with its
+/// fixed-width `1,690`-byte opaque payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompactIronwoodOutput {
+    /// Note commitment x-coordinate (`cmx`, 32 bytes).
+    pub commitment: Digest,
+    /// Ephemeral public key (32 bytes).
+    pub ephemeral_key: EphemeralKey,
+    /// First 52 bytes of `encCiphertext`.
+    pub ciphertext: Ciphertext,
+    /// Fixed-width `1,690`-byte opaque payload stored in the record tail and spliced on request.
+    pub opaque_payload: IronwoodOpaquePayload,
+}
+
+/// One v7 `(4, 1)` Ironwood JoinSplit record preserving input nullifier and output boundaries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompactJoinSplit {
+    /// All input nullifiers of this JoinSplit in wire order (32 bytes each).
+    pub nullifiers: Vec<Digest>,
+    /// All encrypted outputs of this JoinSplit in wire order; output `i` uses `nullifiers[i]` as
+    /// its `rho`.
+    pub outputs: Vec<CompactIronwoodOutput>,
+}
+
+/// Ironwood shielded bundle carried by one [`CompactTransaction`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompactIronwoodBundle {
+    /// Legacy variant-0 Ironwood action list (v6 and v7 `(4, 0)`).
+    Legacy(Vec<CompactShieldedAction>),
+    /// Direct v7 `(4, 1)` Hinoki JoinSplit records, each carrying its per-output opaque payloads.
+    JoinSplits(Vec<CompactJoinSplit>),
+}
+
+impl CompactIronwoodBundle {
+    /// Wraps a non-empty list of legacy variant-0 actions in `Some(Self::Legacy(..))`.
+    pub fn legacy(actions: Vec<CompactShieldedAction>) -> Option<Self> {
+        (!actions.is_empty()).then_some(Self::Legacy(actions))
+    }
+
+    /// Validates bundle-shape invariants: non-empty legacy action lists, and non-empty JoinSplit
+    /// lists whose record dimensions match v7 consensus shapes without mixing payments (`2x2` /
+    /// `5x5`) and key switches (`10x2`).
+    pub(crate) fn check(&self) -> Result<(), CodecError> {
+        match self {
+            Self::Legacy(actions) if actions.is_empty() => Err(CodecError::InvalidRecord),
+            Self::Legacy(_) => Ok(()),
+            Self::JoinSplits(records) => {
+                let first = records.first().ok_or(CodecError::InvalidRecord)?;
+                let is_switch = first.nullifiers.len() > first.outputs.len();
+                for record in records {
+                    let shape = JoinSplitShape::from_dimensions(
+                        record.nullifiers.len(),
+                        record.outputs.len(),
+                    )
+                    .ok_or(CodecError::InvalidRecord)?;
+                    if (shape == JoinSplitShape::KeySwitch10x2) != is_switch {
+                        return Err(CodecError::InvalidRecord);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompactTransaction {
     pub index: u64,
@@ -209,13 +254,9 @@ pub struct CompactTransaction {
     pub sapling_outputs: Vec<CompactSaplingOutput>,
     /// Orchard key-switch spends in wire order. These spends create no Orchard commitments.
     pub orchard_spend_nullifiers: Vec<Digest>,
-    /// Ironwood spends with no paired output, in record order.
-    pub ironwood_spend_nullifiers: Vec<Digest>,
     pub orchard_actions: Vec<CompactShieldedAction>,
-    pub ironwood_actions: Vec<CompactShieldedAction>,
-    /// ZIP 248 bundle variant of the transaction's Ironwood bundle (`1` for `(4, 1)`
-    /// `IronwoodJoinSplit` opaque-payload bundles, `0` otherwise).
-    pub ironwood_bundle_variant: u32,
+    /// Ironwood bundle, if present (`Legacy` for variant 0, `JoinSplits` for variant 1).
+    pub ironwood: Option<CompactIronwoodBundle>,
 }
 
 /// Converts a ZIP 248 v7 fee bundle delta (bundle type 5) into `CompactTx.fee`.
@@ -234,14 +275,56 @@ pub const fn v7_compact_fee(fee_delta: i64, is_coinbase: bool) -> u32 {
 }
 
 impl CompactTransaction {
+    /// Legacy variant-0 Ironwood actions, or an empty slice for absent or variant-1 bundles.
+    pub fn legacy_ironwood_actions(&self) -> &[CompactShieldedAction] {
+        match &self.ironwood {
+            Some(CompactIronwoodBundle::Legacy(actions)) => actions,
+            _ => &[],
+        }
+    }
+
+    /// Direct variant-1 Ironwood JoinSplit records, or an empty slice for absent or legacy
+    /// bundles.
+    pub fn ironwood_join_splits(&self) -> &[CompactJoinSplit] {
+        match &self.ironwood {
+            Some(CompactIronwoodBundle::JoinSplits(records)) => records,
+            _ => &[],
+        }
+    }
+
+    /// Note commitment and `rho` for every Ironwood tree leaf in transaction order.
+    ///
+    /// Within each JoinSplit record, output `i` pairs with `nullifiers[i]` and indexing restarts
+    /// at zero for the next record.
+    pub fn ironwood_outputs(&self) -> impl Iterator<Item = (&Digest, &Digest)> {
+        self.legacy_ironwood_actions().iter().map(|a| (&a.commitment, &a.nullifier)).chain(
+            self.ironwood_join_splits()
+                .iter()
+                .flat_map(|r| r.outputs.iter().map(|o| &o.commitment).zip(&r.nullifiers)),
+        )
+    }
+
+    /// Total number of direct variant-1 Ironwood JoinSplit outputs (and opaque payloads) in this
+    /// transaction.
+    pub fn ironwood_join_split_output_count(&self) -> usize {
+        self.ironwood_join_splits().iter().map(|r| r.outputs.len()).sum()
+    }
+
+    /// ZIP 248 Ironwood bundle variant (`1` for direct JoinSplits, `0` otherwise).
+    pub const fn ironwood_bundle_variant(&self) -> u32 {
+        match self.ironwood {
+            Some(CompactIronwoodBundle::JoinSplits(_)) => 1,
+            _ => 0,
+        }
+    }
+
     /// Whether the transaction has any shielded spends or outputs, including unpaired spends.
     pub(crate) const fn has_payload(&self) -> bool {
         !self.sapling_spends.is_empty()
             || !self.sapling_outputs.is_empty()
             || !self.orchard_spend_nullifiers.is_empty()
-            || !self.ironwood_spend_nullifiers.is_empty()
             || !self.orchard_actions.is_empty()
-            || !self.ironwood_actions.is_empty()
+            || self.ironwood.is_some()
     }
 }
 
@@ -257,12 +340,6 @@ pub struct ParsedCompactBlock {
     pub sapling_additions: u32,
     pub orchard_additions: u32,
     pub ironwood_additions: u32,
-    /// Per-transaction opaque payloads for v7 `(4, 1)` `IronwoodJoinSplit` transactions in this
-    /// block. Empty for pre-NU9 blocks and variant-0 Ironwood bundles.
-    pub ironwood_payloads: Vec<IronwoodTxPayloads>,
-    /// `true` iff this block was parsed by a source that extracts all `(4, 1)` Ironwood opaque
-    /// payloads.
-    pub ironwood_payloads_complete: bool,
 }
 
 impl ParsedCompactBlock {
@@ -275,12 +352,11 @@ impl ParsedCompactBlock {
         }
     }
 
-    /// Conservative encoded byte bound for ingest and read-ahead accounting: the compact record
-    /// upper bound plus the encoded `ironwood_payloads` sidecar byte length.
+    /// Conservative encoded byte bound for ingest and read-ahead accounting: the full
+    /// self-contained stored record bound (compact protobuf envelope plus contiguous Ironwood
+    /// payload tail).
     pub fn ingest_size_bound(&self) -> Result<usize, CodecError> {
-        CompactBlockRecord::encoded_size_bound(&self.transactions)?
-            .checked_add(ironwood_payloads_encoded_size(&self.ironwood_payloads)?)
-            .ok_or(CodecError::Length)
+        CompactBlockRecord::encoded_size_bound(&self.transactions)
     }
 
     /// The record that the index stores for this block, after the tree sizes `before` the block.
@@ -323,30 +399,38 @@ mod tests {
     }
 
     #[test]
-    fn ingest_size_bound_includes_ironwood_payload_sidecars() {
+    fn ingest_size_bound_accounts_for_inline_ironwood_payload_tail() {
         let record = mixed_records(10).swap_remove(9);
-        let mut block = parsed(record.clone());
-        let compact_bound = CompactBlockRecord::encoded_size_bound(&record.transactions).unwrap();
-        assert_eq!(block.ingest_size_bound().unwrap(), compact_bound);
+        let base_bound = parsed(record.clone()).ingest_size_bound().unwrap();
 
-        let payload_len = u16::try_from(IRONWOOD_OPAQUE_PAYLOAD_BYTES).unwrap();
-        let entry = IronwoodTxPayloads {
-            tx_index: 1,
-            action_count: 2,
-            payload_len,
-            raw_bytes: vec![0xab; 2 * IRONWOOD_OPAQUE_PAYLOAD_BYTES],
+        let output = CompactIronwoodOutput {
+            commitment: [1; 32],
+            ephemeral_key: [2; 32],
+            ciphertext: [3; 52],
+            opaque_payload: IronwoodOpaquePayload::filled(0xab),
         };
-        let encoded_len =
-            crate::codec::encode_ironwood_payloads(std::slice::from_ref(&entry)).unwrap().len();
-        block.ironwood_payloads.push(entry);
-        assert_eq!(block.ingest_size_bound().unwrap(), compact_bound + encoded_len);
+        let split = CompactJoinSplit {
+            nullifiers: vec![[4; 32], [5; 32]],
+            outputs: vec![output.clone(), output],
+        };
+        let mut with_joinsplit = record;
+        with_joinsplit.transactions.push(CompactTransaction {
+            index: 99,
+            txid: transaction::Hash([7; 32]),
+            fee: 10_000,
+            sapling_spends: Vec::new(),
+            sapling_outputs: Vec::new(),
+            orchard_spend_nullifiers: Vec::new(),
+            orchard_actions: Vec::new(),
+            ironwood: Some(CompactIronwoodBundle::JoinSplits(vec![split.clone()])),
+        });
+        let bound = parsed(with_joinsplit.clone()).ingest_size_bound().unwrap();
+        assert!(bound >= base_bound + 2 * IRONWOOD_OPAQUE_PAYLOAD_BYTES);
 
-        block.ironwood_payloads = vec![IronwoodTxPayloads {
-            tx_index: 1,
-            action_count: 1,
-            payload_len,
-            raw_bytes: vec![0; crate::codec::MAX_RECORD_BYTES],
-        }];
-        assert_eq!(block.ingest_size_bound(), Err(CodecError::Length));
+        // Exceeding `MAX_IRONWOOD_PAYLOAD_BYTES` (2_000_000 B -> >1,183 outputs) fails sizing.
+        let mut oversized = with_joinsplit;
+        oversized.transactions.last_mut().unwrap().ironwood =
+            Some(CompactIronwoodBundle::JoinSplits(vec![split; 600]));
+        assert_eq!(parsed(oversized).ingest_size_bound(), Err(CodecError::Length));
     }
 }

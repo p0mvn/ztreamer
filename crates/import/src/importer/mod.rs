@@ -3,9 +3,11 @@
 //! [`Importer::run`] reads the manifest of the source. It refuses a manifest for another
 //! network or genesis block, and an index that is sealed at or above the manifest. If the index
 //! has sealed ranges, the manifest entry that ends at the sealed tip must have the hash and the
-//! tree sizes of the tip block ([`ImportError::SealedTip`], [`ImportError::ReorgedTip`]). The
-//! importer then deletes the mutable rows above the sealed tip: an install needs an index with
-//! none, and the tail indexes those blocks again.
+//! tree sizes of the tip block ([`ImportError::SealedTip`], [`ImportError::ReorgedTip`]). Once
+//! the first new epoch is fetched, verified, attested, and sampled, the importer deletes any
+//! mutable rows above the sealed tip right before installing it: an install needs an index with
+//! none, and deferring the delete prevents an unverified source from erasing the local mutable
+//! suffix on failure.
 //!
 //! Then it starts the epochs after the sealed tip of the index in height order, at most two
 //! for each of the [`ImportConfig::import_workers`] at a time. A sealed tip inside an epoch of
@@ -62,7 +64,9 @@ use tokio::sync::{Semaphore, watch};
 use tracing::{Instrument as _, Span, info};
 use zakura_chain::{block, parameters::Network};
 use ztreamer_blocking::{BlockingTask, BlockingTaskCancelled};
-use ztreamer_chain::codec::CompactBlockRecord;
+use ztreamer_chain::codec::{
+    CompactBlockRecord, MAX_RANGE_BLOB_BYTES, RANGE_FORMAT_VERSION, is_supported_range_version,
+};
 use ztreamer_index::index::{BlockId, Index, IndexError, IndexState, range_meta::NodeId};
 use ztreamer_snapshot::{epoch::Epoch, manifest::Manifest, manifest_entry::ManifestEntry};
 
@@ -172,6 +176,31 @@ pub enum ImportError {
         manifest: block::Hash,
         /// The genesis hash of the index.
         index: block::Hash,
+    },
+    /// A manifest entry uses a range format version this build cannot install.
+    #[error(
+        "manifest range at height {start_height} has range_version {manifest}, expected {expected}"
+    )]
+    RangeVersion {
+        /// The first height of the incompatible range.
+        start_height: u32,
+        /// The range version declared in the manifest.
+        manifest: u8,
+        /// The range version required by this build.
+        expected: u8,
+    },
+    /// A manifest entry declares a range blob size above the maximum valid range encoding, or the
+    /// manifest's total declared blob size overflows `u64`.
+    #[error(
+        "manifest range at height {start_height} declares blob_len {blob_len}, above maximum {max}"
+    )]
+    BlobTooLarge {
+        /// The first height of the oversized range.
+        start_height: u32,
+        /// The blob length declared in the manifest.
+        blob_len: u64,
+        /// The maximum valid packed range blob length.
+        max: u64,
     },
     /// The index is sealed at or above the manifest.
     #[error("index is sealed through {index}, at or above the manifest ({manifest})")]
@@ -343,9 +372,9 @@ impl Importer {
                 Some(sealed) => epoch.part_after(sealed).map(|part| (at, part.previous().cloned())),
             })
             .ok_or(ImportError::RangeBoundary { height: sealed.unwrap_or_default() })?;
-        let state = match tip_entry {
-            Some(entry) => self.continue_at_sealed_tip(&entry, state).await?,
-            None => state,
+        let mut pending_mutable_delete = match tip_entry {
+            Some(entry) => self.check_sealed_tip(&entry, state).await?,
+            None => None,
         };
         let mut report = ImportReport {
             sealed_through: sealed,
@@ -392,6 +421,13 @@ impl Importer {
         // the install of each epoch below it.
         let mut next_epoch = epoch_import.epochs_to_import().start;
         while let Some((at, rows, _budget_permit, span)) = epochs.try_next().await? {
+            if let Some(pending) = pending_mutable_delete.take() {
+                epoch_import
+                    .delete_mutable_suffix(pending)
+                    .instrument(span.clone())
+                    .await
+                    .inspect_err(|error| record_error(&span, error))?;
+            }
             let install = epoch_import.install_rows(rows);
             let state = install
                 .instrument(span.clone())
@@ -421,7 +457,8 @@ impl Importer {
         Ok(retry.run("manifest", wait_for_shutdown(shutdown), || self.fetcher.manifest()).await?)
     }
 
-    /// Refuses a manifest for another network or genesis block than the index.
+    /// Refuses a manifest for another network, genesis block, or range format version before
+    /// mutating any local index state.
     fn check_identity(&self, manifest: &Manifest) -> Result<(), ImportError> {
         let network = &self.config.network;
         if manifest.network() != network.to_string() {
@@ -432,21 +469,44 @@ impl Importer {
             let (manifest, index) = (manifest.genesis_hash(), network.genesis_hash());
             return Err(ImportError::Genesis { manifest, index });
         }
+        let mut total_bytes = 0u64;
+        for entry in manifest.entries() {
+            if !is_supported_range_version(entry.range_version) {
+                return Err(ImportError::RangeVersion {
+                    start_height: entry.start_height,
+                    manifest: entry.range_version,
+                    expected: RANGE_FORMAT_VERSION,
+                });
+            }
+            if entry.blob_len > MAX_RANGE_BLOB_BYTES {
+                return Err(ImportError::BlobTooLarge {
+                    start_height: entry.start_height,
+                    blob_len: entry.blob_len,
+                    max: MAX_RANGE_BLOB_BYTES,
+                });
+            }
+            total_bytes =
+                total_bytes.checked_add(entry.blob_len).ok_or(ImportError::BlobTooLarge {
+                    start_height: entry.start_height,
+                    blob_len: entry.blob_len,
+                    max: MAX_RANGE_BLOB_BYTES,
+                })?;
+        }
         Ok(())
     }
 
     /// Checks that `entry`, the manifest entry that ends at the sealed tip, has the hash and the
-    /// tree sizes of the tip block. Then deletes the mutable rows above the sealed tip, and
-    /// gives the index state after the delete.
+    /// tree sizes of the tip block. Returns the deferred deletion descriptor if mutable rows exist
+    /// above the sealed tip; actual deletion waits until the first new epoch is verified.
     ///
     /// If `entry` does not agree with the tip block, the node decides which one is wrong: a
     /// node with the tip block gives [`ImportError::SealedTip`], another node gives
     /// [`ImportError::ReorgedTip`].
-    async fn continue_at_sealed_tip(
+    async fn check_sealed_tip(
         &self,
         entry: &ManifestEntry,
         state: IndexState,
-    ) -> Result<IndexState, ImportError> {
+    ) -> Result<Option<PendingMutableDelete>, ImportError> {
         let height = entry.end_height;
         let tip = self.blocking(move |index| Self::read_block(index, height)).await?;
         if tip.hash != entry.end_hash || tip.end_tree_sizes != entry.end_tree_sizes {
@@ -462,19 +522,28 @@ impl Importer {
                 ImportError::ReorgedTip { height }
             });
         }
-        let Some(durable_tip) = state.durable_tip().filter(|durable| durable.height > height)
-        else {
-            return Ok(state);
-        };
-        let (generation, ancestor) = (state.generation(), BlockId::new(height, tip.hash));
+        Ok(state.durable_tip().filter(|durable| durable.height > height).map(|durable| {
+            PendingMutableDelete {
+                generation: state.generation(),
+                ancestor: BlockId::new(height, tip.hash),
+                deleted_through: durable.height,
+            }
+        }))
+    }
+
+    /// Deletes the mutable rows above the sealed tip once the first new epoch is verified.
+    pub(crate) async fn delete_mutable_suffix(
+        &self,
+        pending: PendingMutableDelete,
+    ) -> Result<IndexState, ImportError> {
         let state = self
             .blocking(move |index| {
-                index.replace_mutable_suffix(generation, ancestor, Vec::new(), None)
+                index.replace_mutable_suffix(pending.generation, pending.ancestor, Vec::new(), None)
             })
             .await?;
         info!(
-            sealed_through = height,
-            deleted_through = durable_tip.height,
+            sealed_through = pending.ancestor.height,
+            deleted_through = pending.deleted_through,
             "deleted the mutable rows above the sealed tip; the tail indexes them again"
         );
         Ok(state)
@@ -493,6 +562,15 @@ impl Importer {
         let index = Arc::clone(&self.index);
         Ok(BlockingTask::spawn(move || call(&index)).join().await??)
     }
+}
+
+/// Deferred deletion of mutable rows above the sealed tip, executed only after the first new
+/// epoch passes download, rebuild, attestation, and sampling.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingMutableDelete {
+    generation: u64,
+    ancestor: BlockId,
+    deleted_through: u32,
 }
 
 /// Resolves when `shutdown` becomes `true`. A dropped sender never stops the import.
